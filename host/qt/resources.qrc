@@ -1,0 +1,7 @@
+<RCC>
+    <qresource prefix="/brand">
+        <file alias="logo.png">assets/huayan-logo.png</file>
+        <file alias="icon.png">assets/huayan-icon.png</file>
+        <file alias="angle-preview.svg">assets/angle-preview.svg</file>
+    </qresource>
+</RCC>

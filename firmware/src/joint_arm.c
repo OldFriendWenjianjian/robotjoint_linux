@@ -1,0 +1,969 @@
+#include "joint_arm.h"
+#include "motor_control.h"
+#include <math.h>
+#include <string.h>
+
+#define PI_F            3.14159265f
+#define TWO_PI_F        6.28318531f
+#define DEG             (PI_F / 180.0f)
+#define ARM_ID_MAX      8.0f    /* A, d-axis current that burns regen energy */
+#define ARM_I_TOTAL_MAX 10.0f   /* A, |Id, Iq| vector, below the 15 A soft trip */
+#define ARM_WN_MOVE     20.0f   /* rad/s */
+#define ARM_WN_HOLD     30.0f
+#define ARM_ZETA        0.9f
+#define ARM_KP_MAX      150.0f  /* A/rad */
+#define ARM_KD_MAX      12.0f   /* A/(rad/s): one encoder count (0.305 deg/s) < 70 mA */
+#define ARM_KP_MIN      8.0f
+#define ARM_KD_MIN      0.8f
+#define ARM_FRICTION_V  (2.0f * DEG)
+#define ARM_LAG_FREEZE  (3.0f * DEG)
+#define ARM_LAG_STOP    (5.0f * DEG)
+#define ARM_LAG_FAULT   (15.0f * DEG)
+#define ARM_LAG_FAULT_STEPS     600U   /* 300 ms */
+#define ARM_OVERSPEED_MARGIN    (60.0f * DEG)
+#define ARM_OVERSPEED_STEPS     100U   /* 50 ms */
+#define ARM_STILL_OMEGA         (2.0f * DEG)
+#define ARM_STILL_STEPS         60U    /* 30 ms */
+#define ARM_ARRIVAL_TIMEOUT     600U   /* 300 ms after the reference stops */
+#define ARM_CAL_SPEED           (60.0f * DEG)
+#define ARM_CAL_ACC             (600.0f * DEG)
+#define ARM_CAL_RETURN_SPEED    (90.0f * DEG)
+#define ARM_CAL_SETTLE_STEPS    800U   /* 400 ms */
+#define ARM_CAL_MIN_SAMPLES     2000U  /* per direction */
+#define ARM_CAL_FRICTION_MARGIN 0.3f   /* A, friction allowance before the fit */
+#define ARM_KT_EFFICIENCY       0.85f  /* nominal gear efficiency before calibration */
+#define ARM_BRAKE_KB_MIN        6.0f   /* A/(rad/s) */
+#define ARM_BRAKE_STILL_STEPS   1000U  /* 500 ms */
+#define ARM_BRAKE_MAX_STEPS     60000U /* 30 s */
+#define ARM_SAVE_MOVES          10U
+
+/* ------------------------------------------------------------ math */
+
+static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+static float signf(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
+
+static float wrap_pi(float x)
+{
+    float turns = x / TWO_PI_F;
+    int32_t n = (int32_t)(turns + (turns >= 0.0f ? 0.5f : -0.5f));
+    return x - (float)n * TWO_PI_F;
+}
+
+/* |error| < 4e-6 over the full circle; cheap enough for the 2 kHz ISR. */
+static float fsin(float x)
+{
+    x = wrap_pi(x);
+    if (x > 0.5f * PI_F) { x = PI_F - x; }
+    else if (x < -0.5f * PI_F) { x = -PI_F - x; }
+    float x2 = x * x;
+    return x * (1.0f + x2 * (-1.0f / 6.0f + x2 * (1.0f / 120.0f +
+        x2 * (-1.0f / 5040.0f + x2 * (1.0f / 362880.0f)))));
+}
+static float fcos(float x) { return fsin(x + 0.5f * PI_F); }
+
+static int32_t to_mdeg(float rad)
+{
+    float v = rad * (180000.0f / PI_F);
+    if (v > 2.0e9f) { v = 2.0e9f; }
+    if (v < -2.0e9f) { v = -2.0e9f; }
+    return (int32_t)(v + (v >= 0.0f ? 0.5f : -0.5f));
+}
+
+/* ------------------------------------------------------------ model */
+
+static float load_moment(int32_t grams, int32_t millimeters)
+{
+    return ARM_BEAM_MASS_KG * ARM_BEAM_COM_M +
+        ((float)grams / 1000.0f) * ((float)millimeters / 1000.0f);
+}
+
+static float load_inertia(const arm_t *a, int32_t grams, int32_t millimeters)
+{
+    float m = (float)grams / 1000.0f, d = (float)millimeters / 1000.0f;
+    float gear = (float)a->motor.gear;
+    return ARM_BEAM_J_KGM2 + m * d * d + a->motor.rotor_j * gear * gear;
+}
+
+static float datasheet_kt(const arm_t *a) { return a->motor.kt_motor * (float)a->motor.gear; }
+
+static float set_kt(const arm_set_t *s)
+{
+    float g = sqrtf(s->base.gs * s->base.gs + s->base.gc * s->base.gc);
+    return g > 1e-3f ? ARM_GRAVITY * load_moment(s->load_g, s->load_mm) / g : 0.0f;
+}
+
+static float gravity_amplitude(const arm_model_t *m)
+{
+    return sqrtf(m->gs * m->gs + m->gc * m->gc);
+}
+
+static void gains(const arm_t *a, bool hold, float *kp, float *kd)
+{
+    float wn = hold ? ARM_WN_HOLD : ARM_WN_MOVE;
+    float j = a->model.j > 1e-4f ? a->model.j : 1e-4f;
+    *kp = clampf(j * wn * wn, ARM_KP_MIN, ARM_KP_MAX);
+    *kd = clampf(j * 2.0f * ARM_ZETA * wn, ARM_KD_MIN, ARM_KD_MAX);
+}
+
+static bool same_load(const arm_set_t *s, int32_t grams, int32_t millimeters)
+{
+    return s->flags != 0U && s->load_g == grams && s->load_mm == millimeters;
+}
+
+/* Calibrated set with the most moves: the reference for a predicted load. */
+static int reference_set(const arm_t *a)
+{
+    int best = -1;
+    for (int i = 0; i < (int)ARM_SET_COUNT; ++i) {
+        if ((a->sets[i].flags & ARM_SET_CALIBRATED) && set_kt(&a->sets[i]) > 0.0f &&
+            (best < 0 || a->sets[i].moves > a->sets[best].moves)) { best = i; }
+    }
+    return best;
+}
+
+/* Empty slot, else the least used predicted set; a calibration may also
+ * replace the least used calibrated set. -1: nothing may be replaced. */
+static int free_slot(const arm_t *a, int keep, bool replace_calibrated)
+{
+    int pick = -1;
+    for (int i = 0; i < (int)ARM_SET_COUNT; ++i) {
+        if (a->sets[i].flags == 0U) { return i; }
+    }
+    for (int pass = 0; pass < (replace_calibrated ? 2 : 1) && pick < 0; ++pass) {
+        for (int i = 0; i < (int)ARM_SET_COUNT; ++i) {
+            if (i == keep || (pass == 0 && (a->sets[i].flags & ARM_SET_CALIBRATED))) { continue; }
+            if (pick < 0 || a->sets[i].moves < a->sets[pick].moves) { pick = i; }
+        }
+    }
+    return pick < 0 && replace_calibrated ? 0 : pick;
+}
+
+static void select_set(arm_t *a)
+{
+    a->active = -1;
+    a->model_ready = false;
+    for (int i = 0; i < (int)ARM_SET_COUNT; ++i) {
+        if (same_load(&a->sets[i], a->load_g, a->load_mm)) {
+            a->active = (int8_t)i;
+            a->model = a->sets[i].model;
+            a->model_ready = true;
+            return;
+        }
+    }
+    int ref = reference_set(a);
+    if (ref < 0) { return; }
+    float kt = set_kt(&a->sets[ref]);
+    arm_model_t m = a->sets[ref].model;
+    m.gs = ARM_GRAVITY * load_moment(a->load_g, a->load_mm) / kt;
+    m.gc = 0.0f;
+    m.j = load_inertia(a, a->load_g, a->load_mm) / kt;
+    a->model = m;
+    a->model_ready = true;
+    int slot = free_slot(a, ref, false);
+    if (slot < 0) { return; } /* all sets calibrated: predict, do not store */
+    a->sets[slot] = (arm_set_t){a->load_g, a->load_mm, m, m, 0U, ARM_SET_PREDICTED};
+    a->active = (int8_t)slot;
+    a->model_ready = true;
+}
+
+static bool arm_ok(const arm_t *a) { return a->model_ready && a->zero_valid && a->motor.gear; }
+
+static float angle_of(const arm_t *a, int64_t counts)
+{
+    int64_t d = counts - a->down_counts;
+    if (d > 100000000LL) { d = 100000000LL; }
+    if (d < -100000000LL) { d = -100000000LL; }
+    return (float)d / a->counts_per_rad;
+}
+
+/* ------------------------------------------------------------ public setup */
+
+void joint_arm_init(arm_t *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->config = a->live = (arm_config_t)ARM_CONFIG_DEFAULT;
+    a->active = -1;
+}
+
+void joint_arm_set_motor(arm_t *a, const arm_motor_t *motor)
+{
+    if (a->running || a->braking) { return; }
+    if (a->stored_motor && a->stored_motor != motor->type) {
+        memset(a->sets, 0, sizeof(a->sets));
+        a->zero_valid = a->zero_stored = false;
+    }
+    a->stored_motor = motor->type;
+    a->motor = *motor;
+    a->counts_per_rad = 16384.0f * (float)motor->gear / TWO_PI_F;
+    if (a->state == ARM_CAL_FAILED) { a->state = ARM_OFF; }
+    select_set(a);
+}
+
+bool joint_arm_set_load(arm_t *a, int32_t grams, int32_t millimeters)
+{
+    if (a->running || grams < 0 || grams > ARM_LOAD_G_MAX ||
+        millimeters < 0 || millimeters > ARM_LOAD_MM_MAX) { return false; }
+    a->load_g = grams;
+    a->load_mm = millimeters;
+    if (a->motor.gear) { select_set(a); }
+    a->save_pending = true;
+    return true;
+}
+
+bool joint_arm_set_config(arm_t *a, const arm_config_t *config)
+{
+    if (!arm_config_valid(config) || (a->running && a->state == ARM_CALIBRATING)) { return false; }
+    a->config = *config;
+    if (!a->running) { a->live = *config; } /* else from the next move on */
+    a->save_pending = true;
+    return true;
+}
+
+void joint_arm_forget(arm_t *a)
+{
+    if (a->active < 0) { return; }
+    arm_set_t *s = &a->sets[a->active];
+    s->model = s->base;
+    s->moves = 0U;
+    if (!a->running || a->state != ARM_CALIBRATING) { a->model = s->model; }
+    a->save_pending = true;
+}
+
+void joint_arm_observe(arm_t *a, int64_t position_counts, float omega)
+{
+    if (a->running || !a->motor.gear) { return; }
+    a->phi = angle_of(a, position_counts);
+    a->omega = omega;
+}
+
+void joint_arm_invalidate_zero(arm_t *a)
+{
+    if (a->zero_valid || a->zero_stored) { a->save_pending = true; }
+    a->zero_valid = a->zero_stored = false;
+}
+
+void joint_arm_restore_zero(arm_t *a, bool position_restored)
+{
+    a->zero_valid = a->zero_stored && position_restored;
+}
+
+void joint_arm_report(const arm_t *a, arm_report_t *r)
+{
+    r->load_g = a->load_g;
+    r->load_mm = a->load_mm;
+    r->model = a->model;
+    r->model_ready = a->model_ready;
+    r->kt = joint_arm_kt(a);
+    r->down_counts = a->down_counts;
+    r->zero_valid = a->zero_valid;
+    r->config = a->config;
+}
+
+float joint_arm_kt(const arm_t *a)
+{
+    return a->active >= 0 && (a->sets[a->active].flags & ARM_SET_CALIBRATED) ?
+        set_kt(&a->sets[a->active]) : 0.0f;
+}
+
+int32_t joint_arm_angle_mdeg(const arm_t *a, int64_t counts)
+{
+    if (!a->zero_valid || !a->motor.gear) { return 0; }
+    int64_t span = 16384LL * a->motor.gear;
+    int64_t d = (counts - a->down_counts) * 360000LL;
+    d = d >= 0 ? (d + span / 2) / span : -((-d + span / 2) / span);
+    return d > 2000000000LL ? 2000000000 : (d < -2000000000LL ? -2000000000 : (int32_t)d);
+}
+
+/* ------------------------------------------------------------ requests */
+
+/* Worst |Ig| along [from, to] for Ig = G sin(phi + e). */
+static float worst_gravity(const arm_model_t *m, float from, float to)
+{
+    float g = gravity_amplitude(m);
+    float e = atan2f(m->gc, m->gs);
+    float lo = (from < to ? from : to) + e, hi = (from < to ? to : from) + e;
+    /* A peak of |sin| sits at pi/2 + k pi. */
+    float k = ceilf((lo - 0.5f * PI_F) / PI_F);
+    if (0.5f * PI_F + k * PI_F <= hi) { return g; }
+    float s1 = fabsf(sinf(lo)), s2 = fabsf(sinf(hi));
+    return g * (s1 > s2 ? s1 : s2);
+}
+
+int joint_arm_request(arm_t *a, arm_request_t request, int32_t target_mdeg)
+{
+    if (!a->motor.gear) { return ARM_ERR_NOT_CAL; }
+    if (a->stop_wanted) { return ARM_ERR_BUSY; } /* a failed calibration is being lowered */
+    if (a->running && a->state == ARM_CALIBRATING && request != ARM_REQ_CAL) { return ARM_ERR_BUSY; }
+    if (request == ARM_REQ_CAL) {
+        /* The legs pass horizontal at constant speed: gravity plus friction
+         * must fit the current limit, or the arm stalls under the load. */
+        float g = a->model_ready ? gravity_amplitude(&a->model) :
+            ARM_GRAVITY * load_moment(a->load_g, a->load_mm) / (datasheet_kt(a) * ARM_KT_EFFICIENCY);
+        if (g + ARM_CAL_FRICTION_MARGIN > 0.85f * (float)a->config.cur / 1000.0f) { return ARM_ERR_CURRENT; }
+        a->request = request;
+        return ARM_OK;
+    }
+    if (!arm_ok(a)) { return ARM_ERR_NOT_CAL; }
+    if (request == ARM_REQ_MOVE) {
+        if (target_mdeg < -ARM_TARGET_LIMIT_MDEG || target_mdeg > ARM_TARGET_LIMIT_MDEG) {
+            return ARM_ERR_RANGE;
+        }
+        float target = (float)target_mdeg * (PI_F / 180000.0f);
+        float from = a->running ? a->p_ref : a->phi;
+        float available = 0.85f * (float)a->config.cur / 1000.0f -
+            worst_gravity(&a->model, from, target) -
+            (a->model.fp > a->model.fn ? a->model.fp : a->model.fn);
+        if (available <= 0.0f || available / (a->model.j > 1e-4f ? a->model.j : 1e-4f) <
+            200.0f * DEG) { return ARM_ERR_CURRENT; }
+        a->request_target = target;
+    }
+    a->request = request;
+    return ARM_OK;
+}
+
+static void start_move(arm_t *a, float target)
+{
+    if (a->state != ARM_MOVING || !a->traj_active) {
+        /* From standstill: start the reference at the arm, no error step. */
+        if (!a->traj_active) { a->p_ref = a->phi; a->v_ref = 0.0f; }
+        a->move_start = a->phi;
+        a->peak_omega = 0.0f;
+        memset(a->learn_rx, 0, sizeof(a->learn_rx));
+        memset(a->learn_xx, 0, sizeof(a->learn_xx));
+        a->learn_n = 0U;
+    }
+    a->target = target;
+    a->move_dir = signf(target - a->p_ref);
+    a->overshoot = 0.0f;
+    a->traj_active = true;
+    a->arrived = false;
+    a->still_steps = 0U;
+    a->lag_steps = 0U;
+}
+
+static void begin_calibration(arm_t *a, const arm_input_t *in)
+{
+    if (!a->zero_valid) {
+        /* The arm hangs at rest when the bridge starts: take that as down. */
+        a->down_counts = in->position_counts;
+        a->phi = 0.0f;
+    }
+    float kt = datasheet_kt(a) * ARM_KT_EFFICIENCY;
+    a->cal_gnom = ARM_GRAVITY * load_moment(a->load_g, a->load_mm) / kt;
+    a->cal_jnom = load_inertia(a, a->load_g, a->load_mm) / kt;
+    if (!a->model_ready) { a->model = (arm_model_t){a->cal_gnom, 0.0f, 0.0f, 0.0f, 0.0f, a->cal_jnom}; }
+    a->state = ARM_CALIBRATING;
+    a->fail = ARM_FAIL_NONE;
+    a->stop_wanted = false;
+    a->live = a->config;
+    a->progress = 0U;
+    a->cal_phase = 0U;
+    a->cal_since = a->steps;
+    a->cal_start = a->phi;
+    a->p_ref = a->phi;
+    a->v_ref = 0.0f;
+    a->target = a->phi;
+    a->traj_active = false;
+    a->arrived = true;
+    memset(a->ata, 0, sizeof(a->ata));
+    memset(a->atb, 0, sizeof(a->atb));
+    a->cal_npos = a->cal_nneg = a->cal_clipped = 0U;
+    a->lag_steps = a->fast_steps = 0U;
+}
+
+static void apply_request(arm_t *a, const arm_input_t *in)
+{
+    arm_request_t r = a->request;
+    a->request = ARM_REQ_NONE;
+    if (r == ARM_REQ_CAL) {
+        begin_calibration(a, in);
+    } else if (r == ARM_REQ_MOVE) {
+        a->live = a->config;
+        start_move(a, a->request_target);
+        a->state = ARM_MOVING;
+    } else if (r == ARM_REQ_HOLD) {
+        if (a->traj_active) {
+            /* Brake at ADEC from the current reference, then hold there. */
+            float dec = (float)a->live.dec * DEG;
+            start_move(a, a->p_ref + a->v_ref * fabsf(a->v_ref) / (2.0f * dec));
+            a->state = ARM_MOVING;
+        } else {
+            a->p_ref = a->target = a->phi;
+            a->v_ref = 0.0f;
+            a->state = ARM_HOLDING;
+            a->arrived = true;
+        }
+    }
+}
+
+/* ------------------------------------------------------------ enter / leave */
+
+void joint_arm_enter(arm_t *a, const arm_input_t *in)
+{
+    a->running = true;
+    a->braking = false;
+    a->phi = angle_of(a, in->position_counts);
+    a->omega = in->omega;
+    a->p_ref = a->target = a->phi;
+    a->v_ref = a->a_ref = 0.0f;
+    a->traj_active = false;
+    a->arrived = true;
+    a->lag_steps = a->fast_steps = 0U;
+    a->v0 = in->bus_v;
+    a->id_volt = 0.0f;
+    a->stop_wanted = false;
+    a->live = a->config;
+    if (a->model_ready) { a->model = a->active >= 0 ? a->sets[a->active].model : a->model; }
+    a->state = arm_ok(a) ? ARM_HOLDING : ARM_OFF;
+}
+
+void joint_arm_leave(arm_t *a, bool aborted)
+{
+    if (a->state == ARM_CALIBRATING) {
+        a->state = ARM_CAL_FAILED;
+        a->fail = ARM_FAIL_ABORT;
+        a->progress = 0U;
+        select_set(a); /* drop the nominal calibration model */
+    } else if (a->state != ARM_CAL_FAILED) {
+        a->state = ARM_OFF;
+    } else {
+        select_set(a); /* a failed fit held the arm with the calibration model */
+    }
+    (void)aborted;
+    a->running = false;
+    a->stop_wanted = false;
+    a->traj_active = false;
+    a->request = ARM_REQ_NONE;
+    a->iq = a->id = 0.0f;
+}
+
+/* ------------------------------------------------------------ trajectory */
+
+/* Online time-optimal profile: full speed, then brake at dec so the
+ * reference reaches the target exactly at zero speed. Re-plans every step. */
+static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, float dt)
+{
+    if (!a->traj_active) { a->v_ref = 0.0f; a->a_ref = 0.0f; return; }
+    if (dt <= 0.0f) { a->a_ref = 0.0f; return; } /* governor holds the reference */
+    float p = a->p_ref, v = a->v_ref, d = a->target - p, dist = fabsf(d);
+    float dir = d >= 0.0f ? 1.0f : -1.0f, speed = fabsf(v);
+    if (dist < 2e-4f && speed < dec * ARM_DT * 2.0f) {
+        a->p_ref = a->target; a->v_ref = 0.0f; a->a_ref = 0.0f;
+        a->traj_active = false;
+        return;
+    }
+    /* Moving down (gravity accelerating the arm) uses the descent limit. */
+    float heading = speed > 1e-4f ? signf(v) : dir;
+    float vlim = fsin(p) * heading < -0.05f && vdown < vmax ? vdown : vmax;
+    float acc_cmd;
+    bool braking_to_target = false;
+    if (v * dir <= 0.0f && speed > 1e-4f) {
+        acc_cmd = dir * dec;                      /* moving away: stop first */
+    } else if (speed * speed / (2.0f * dec) >= dist - speed * dt) {
+        float need = speed * speed / (2.0f * (dist > 1e-6f ? dist : 1e-6f));
+        acc_cmd = -dir * (need < 1.25f * dec ? need : 1.25f * dec);
+        braking_to_target = true;
+    } else if (speed > vlim) {
+        float step = (speed - vlim) / dt;
+        acc_cmd = -dir * (step < dec ? step : dec);
+    } else {
+        float step = (vlim - speed) / dt;
+        acc_cmd = dir * (step < acc ? step : acc);
+    }
+    float v_new = v + acc_cmd * dt;
+    if (braking_to_target && v_new * dir < 0.0f) { v_new = 0.0f; }
+    a->p_ref = p + 0.5f * (v + v_new) * dt;
+    a->v_ref = v_new;
+    a->a_ref = acc_cmd;
+    if ((a->target - a->p_ref) * dir < 0.0f && braking_to_target) {
+        a->p_ref = a->target; a->v_ref = 0.0f; a->a_ref = 0.0f;
+        a->traj_active = false;
+    }
+}
+
+/* ------------------------------------------------------------ regen */
+
+/* Braking turns the arm's energy into motor current. The supply cannot sink
+ * it, so a d-axis current (no torque) burns the computed regenerative power
+ * in the windings; a slow bus-voltage loop adds to it. */
+static float regen_id(arm_t *a, float iq, float omega, float bus_v)
+{
+    float wm = omega * (float)a->motor.gear;
+    float p = -a->motor.kt_motor * iq * wm;
+    float id = 0.0f;
+    if (p > 0.3f && a->motor.r_phase > 0.0f) {
+        float need = (1.3f * p - 0.3f) / (1.5f * a->motor.r_phase) - iq * iq;
+        if (need > 0.0f) { id = sqrtf(need); }
+    }
+    if (bus_v > 1.0f) {
+        if (a->v0 < 1.0f) { a->v0 = bus_v; } /* idle bus when arm control started */
+        float over = bus_v - (a->v0 + 1.5f);
+        a->id_volt = over > 0.0f ? a->id_volt + over * 20.0f * ARM_DT :
+            a->id_volt - 2.0f * ARM_DT;
+        a->id_volt = clampf(a->id_volt, 0.0f, ARM_ID_MAX);
+    }
+    id += a->id_volt;
+    float room = ARM_I_TOTAL_MAX * ARM_I_TOTAL_MAX - iq * iq;
+    float cap = room > 0.0f ? sqrtf(room) : 0.0f;
+    if (cap > ARM_ID_MAX) { cap = ARM_ID_MAX; }
+    return -(id < cap ? id : cap);
+}
+
+/* Last resort above V0 + 8 V (the d-axis current holds the bus near
+ * V0 + 1.5 V): reduce the regenerative torque itself, none at V0 + 14 V. */
+static float soften_regen(const arm_t *a, float iq, float omega, float bus_v)
+{
+    float start = a->v0 + 8.0f;
+    if (start > 45.0f) { start = 45.0f; } /* none left at 51 V, below the 55 V trip */
+    if (a->v0 < 1.0f || bus_v <= start || iq * omega >= 0.0f) { return iq; }
+    return iq * clampf(1.0f - (bus_v - start) / 6.0f, 0.0f, 1.0f);
+}
+
+/* ------------------------------------------------------------ calibration */
+
+static bool solve4(float m[4][4], float b[4], float x[4])
+{
+    float A[4][5];
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) { A[r][c] = m[r < c ? r : c][r < c ? c : r]; }
+        A[r][4] = b[r];
+    }
+    for (int col = 0; col < 4; ++col) {
+        int pivot = col;
+        for (int r = col + 1; r < 4; ++r) { if (fabsf(A[r][col]) > fabsf(A[pivot][col])) { pivot = r; } }
+        if (fabsf(A[pivot][col]) < 1e-6f) { return false; }
+        if (pivot != col) {
+            for (int c = 0; c < 5; ++c) { float t = A[col][c]; A[col][c] = A[pivot][c]; A[pivot][c] = t; }
+        }
+        for (int r = 0; r < 4; ++r) {
+            if (r == col) { continue; }
+            float f = A[r][col] / A[col][col];
+            for (int c = col; c < 5; ++c) { A[r][c] -= f * A[col][c]; }
+        }
+    }
+    for (int r = 0; r < 4; ++r) { x[r] = A[r][4] / A[r][r]; }
+    return true;
+}
+
+/* A failed fit keeps holding the arm where it is with the model it used and
+ * asks the foreground for the damping brake (as STOP); a fault stops the
+ * controller at once (the brake follows from the fault). */
+static void cal_fail(arm_t *a, arm_fail_t why, bool stop)
+{
+    a->state = ARM_CAL_FAILED;
+    a->fail = why;
+    a->progress = 0U;
+    a->cal_phase = 0U;
+    a->traj_active = false;
+    a->v_ref = a->a_ref = 0.0f;
+    if (stop) {
+        a->running = false;
+        select_set(a);
+    } else {
+        a->stop_wanted = true;
+    }
+}
+
+/* Fit I = gs sin + gc cos + fp [w>0] - fn [w<0] over both constant-speed legs. */
+static void cal_finish_fit(arm_t *a)
+{
+    float x[4];
+    if (a->cal_npos < ARM_CAL_MIN_SAMPLES || a->cal_nneg < ARM_CAL_MIN_SAMPLES ||
+        !solve4(a->ata, a->atb, x)) {
+        cal_fail(a, a->cal_clipped > ARM_CAL_MIN_SAMPLES ? ARM_FAIL_CURRENT : ARM_FAIL_DATA, false);
+        return;
+    }
+    float g = sqrtf(x[0] * x[0] + x[1] * x[1]);
+    if (!(g > 0.05f)) { cal_fail(a, ARM_FAIL_DATA, false); return; }
+    float kt = ARM_GRAVITY * load_moment(a->load_g, a->load_mm) / g;
+    float ratio = kt / datasheet_kt(a);
+    if (!(ratio >= 0.5f && ratio <= 1.2f)) { cal_fail(a, ARM_FAIL_MISMATCH, false); return; }
+    /* Gs sin + Gc cos = G sin(phi + e): the true bottom is at phi = -e. */
+    float e = atan2f(x[1], x[0]);
+    float shift = e * a->counts_per_rad;
+    a->down_counts -= (int64_t)(shift + (shift >= 0.0f ? 0.5f : -0.5f));
+    a->zero_valid = a->zero_stored = true;
+    a->phi += e; a->p_ref += e; a->target += e; a->cal_start += e;
+    float fmax = 0.5f * g + 1.0f;
+    arm_model_t m = {g, 0.0f, clampf(x[2], 0.0f, fmax), clampf(-x[3], 0.0f, fmax), 0.0f,
+                     load_inertia(a, a->load_g, a->load_mm) / kt};
+    int slot = -1;
+    for (int i = 0; i < (int)ARM_SET_COUNT; ++i) {
+        if (same_load(&a->sets[i], a->load_g, a->load_mm)) { slot = i; break; }
+    }
+    if (slot < 0) { slot = free_slot(a, -1, true); }
+    a->sets[slot] = (arm_set_t){a->load_g, a->load_mm, m, m, 0U, ARM_SET_CALIBRATED};
+    /* A predicted copy of the same load elsewhere would shadow this one. */
+    for (int i = 0; i < (int)ARM_SET_COUNT; ++i) {
+        if (i != slot && a->sets[i].load_g == a->load_g && a->sets[i].load_mm == a->load_mm) {
+            memset(&a->sets[i], 0, sizeof(a->sets[i]));
+        }
+    }
+    a->active = (int8_t)slot;
+    a->model = m;
+    a->model_ready = true;
+    a->save_pending = true;
+}
+
+static void cal_collect(arm_t *a, float i_total, bool clipped, float s, float c)
+{
+    if (!a->traj_active || fabsf(a->a_ref) > 1e-3f ||
+        fabsf(a->v_ref) < 0.98f * ARM_CAL_SPEED || fabsf(a->p_ref - a->phi) > ARM_LAG_FREEZE) { return; }
+    if (clipped) { ++a->cal_clipped; return; }
+    float x[4] = {s, c, a->v_ref > 0.0f ? 1.0f : 0.0f, a->v_ref < 0.0f ? 1.0f : 0.0f};
+    for (int r = 0; r < 4; ++r) {
+        for (int k = r; k < 4; ++k) { a->ata[r][k] += x[r] * x[k]; }
+        a->atb[r] += x[r] * i_total;
+    }
+    if (a->v_ref > 0.0f) { ++a->cal_npos; } else { ++a->cal_nneg; }
+}
+
+static void cal_sequence(arm_t *a)
+{
+    uint32_t age = a->steps - a->cal_since;
+    switch (a->cal_phase) {
+    case 0: /* settle at the start */
+        a->progress = (uint8_t)(age * 5U / ARM_CAL_SETTLE_STEPS);
+        if (age >= ARM_CAL_SETTLE_STEPS) {
+            a->cal_phase = 1U;
+            a->cal_since = a->steps;
+            start_move(a, a->cal_start + TWO_PI_F);
+        }
+        break;
+    case 1: /* one turn forward */
+    case 2: /* and back */
+        a->progress = (uint8_t)(5.0f + 40.0f * clampf(fabsf(a->p_ref - (a->cal_phase == 1U ?
+            a->cal_start : a->cal_start + TWO_PI_F)) / TWO_PI_F, 0.0f, 1.0f) +
+            (a->cal_phase == 2U ? 40.0f : 0.0f));
+        if (!a->traj_active && a->arrived) {
+            if (a->cal_phase == 1U) {
+                a->cal_phase = 2U;
+                a->cal_since = a->steps;
+                start_move(a, a->cal_start);
+            } else {
+                cal_finish_fit(a);
+                if (a->state == ARM_CALIBRATING) {
+                    a->cal_phase = 3U;
+                    a->cal_since = a->steps;
+                    start_move(a, 0.0f);
+                }
+            }
+        }
+        break;
+    case 3: /* back to the bottom with the fitted model */
+        a->progress = 90U;
+        if (!a->traj_active && a->arrived) {
+            a->progress = 100U;
+            a->cal_phase = 0U;
+            a->state = ARM_HOLDING;
+            a->save_pending = true;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+/* ------------------------------------------------------------ learning */
+
+static void learn_bound(float *value, float base, float lo_scale, float hi_scale, float floor_abs)
+{
+    float lo = base * lo_scale - floor_abs, hi = base * hi_scale + floor_abs;
+    *value = clampf(*value, lo, hi);
+}
+
+static void learn_update(arm_t *a)
+{
+    if (a->active < 0 || a->state == ARM_CALIBRATING) { return; }
+    arm_set_t *s = &a->sets[a->active];
+    arm_model_t *m = &a->model;
+    float *p[6] = {&m->gs, &m->gc, &m->fp, &m->fn, &m->b, &m->j};
+    float g = gravity_amplitude(&s->base);
+    const float min_xx[6] = {200.0f, 200.0f, 200.0f, 200.0f, 5.0f, 1000.0f};
+    for (int i = 0; i < 6; ++i) {
+        if (a->learn_xx[i] < min_xx[i]) { continue; }
+        float delta = 0.5f * a->learn_rx[i] / a->learn_xx[i];
+        float scale = fabsf(*p[i]);
+        float cap = 0.05f * (scale > 0.0f ? scale : 0.0f);
+        float floor_cap = i == 5 ? 2e-4f : (i == 4 ? 0.005f : 0.01f);
+        if (cap < floor_cap) { cap = floor_cap; }
+        *p[i] += clampf(delta, -cap, cap);
+    }
+    learn_bound(&m->gs, s->base.gs, 0.5f, 2.0f, 0.0f);
+    m->gc = clampf(m->gc, -0.1f * g, 0.1f * g);
+    learn_bound(&m->fp, s->base.fp, 0.5f, 2.0f, 0.05f);
+    learn_bound(&m->fn, s->base.fn, 0.5f, 2.0f, 0.05f);
+    m->fp = clampf(m->fp, 0.0f, 0.5f * g + 1.0f);
+    m->fn = clampf(m->fn, 0.0f, 0.5f * g + 1.0f);
+    m->b = clampf(m->b, 0.0f, 1.0f);
+    learn_bound(&m->j, s->base.j, 0.5f, 2.0f, 0.0f);
+    s->model = *m;
+    ++s->moves;
+    if (++a->moves_since_save >= ARM_SAVE_MOVES) { a->save_pending = true; }
+}
+
+static void learn_collect(arm_t *a, float residual, float s, float c, float fr)
+{
+    if (a->state != ARM_MOVING || !a->traj_active || fabsf(a->p_ref - a->phi) > 2.0f * DEG) { return; }
+    if (fabsf(a->a_ref) < 1e-3f && fabsf(a->v_ref) > 15.0f * DEG) {
+        float x[5] = {s, c, fr > 0.0f ? 1.0f : 0.0f, fr < 0.0f ? -1.0f : 0.0f, a->v_ref};
+        for (int i = 0; i < 5; ++i) {
+            a->learn_rx[i] += residual * x[i];
+            a->learn_xx[i] += x[i] * x[i];
+        }
+    } else if (fabsf(a->a_ref) > 100.0f * DEG) {
+        a->learn_rx[5] += residual * a->a_ref;
+        a->learn_xx[5] += a->a_ref * a->a_ref;
+    }
+    ++a->learn_n;
+}
+
+static void record_arrival(arm_t *a)
+{
+    a->last_error_mdeg = to_mdeg(a->phi - a->target);
+    a->last_settle_ms = (a->steps - a->traj_end_step) * 1000U / ARM_RATE_HZ;
+    if (a->state != ARM_HOLDING) { return; }
+    arm_log_t *l = &a->log[a->log_head];
+    *l = (arm_log_t){to_mdeg(a->move_start), to_mdeg(a->target), a->last_error_mdeg,
+                     to_mdeg(a->overshoot > 0.0f ? a->overshoot : 0.0f), a->load_g, a->load_mm,
+                     (uint16_t)clampf(a->peak_omega / DEG + 0.5f, 0.0f, 65535.0f),
+                     (uint16_t)(a->last_settle_ms > 65535U ? 65535U : a->last_settle_ms)};
+    a->log_head = (uint8_t)((a->log_head + 1U) % ARM_LOG_SIZE);
+    if (a->log_count < ARM_LOG_SIZE) { ++a->log_count; }
+}
+
+/* ------------------------------------------------------------ step */
+
+void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
+{
+    out->iq = out->id = 0.0f;
+    out->fault = 0U;
+    out->release = false;
+    ++a->steps;
+    if (!a->running) { return; }
+    a->phi = angle_of(a, in->position_counts);
+    a->omega = in->omega;
+    if (!in->feedback_valid) {
+        /* A few ms without speed (window restart): keep carrying the
+         * weight, no PD; a lasting loss is an encoder fault (brake). */
+        float imax = (float)a->live.cur / 1000.0f;
+        a->iq = clampf(a->model.gs * fsin(a->phi) + a->model.gc * fcos(a->phi), -imax, imax);
+        a->id = 0.0f;
+        out->iq = a->iq;
+        return;
+    }
+    if (a->request != ARM_REQ_NONE) { apply_request(a, in); }
+    if (a->state != ARM_CALIBRATING && a->state != ARM_MOVING && a->state != ARM_HOLDING &&
+        a->state != ARM_CAL_FAILED) {
+        a->iq = a->id = 0.0f;
+        return;
+    }
+
+    bool cal = a->state == ARM_CALIBRATING;
+    if (cal) { cal_sequence(a); }
+    /* A failed calibration holds the arm until the foreground brakes it down. */
+    bool failed = a->state == ARM_CAL_FAILED;
+    if (failed) { cal = false; }
+    float vmax = (float)a->live.vmax * DEG, vdown = (float)a->live.down * DEG;
+    float acc = (float)a->live.acc * DEG, dec = (float)a->live.dec * DEG;
+    if (cal && a->cal_phase != 3U) {
+        vmax = vdown = ARM_CAL_SPEED;
+        acc = dec = ARM_CAL_ACC;
+    } else if (cal) {
+        vmax = vmax < ARM_CAL_RETURN_SPEED ? vmax : ARM_CAL_RETURN_SPEED;
+        vdown = vdown < vmax ? vdown : vmax;
+    }
+    /* Never ask for more acceleration than the current limit allows here. */
+    float amax = (0.85f * (float)a->live.cur / 1000.0f - fabsf(a->model.gs) -
+        (a->model.fp > a->model.fn ? a->model.fp : a->model.fn)) / (a->model.j > 1e-4f ? a->model.j : 1e-4f);
+    if (amax < 200.0f * DEG) { amax = 200.0f * DEG; }
+    if (acc > amax) { acc = amax; }
+    if (dec > amax) { dec = amax; }
+
+    /* Reference governor: while the arm lags more than 3 deg, the reference
+     * slows down (stops at 5 deg) instead of running away. Braking never waits. */
+    bool was_active = a->traj_active;
+    float lag = (a->p_ref - a->phi) * signf(a->v_ref);
+    float scale = a->a_ref * a->v_ref < 0.0f ? 1.0f :
+        clampf((ARM_LAG_STOP - lag) / (ARM_LAG_STOP - ARM_LAG_FREEZE), 0.0f, 1.0f);
+    trajectory(a, vmax, vdown, acc, dec, ARM_DT * scale);
+    if (was_active && !a->traj_active) {
+        a->traj_end_step = a->steps;
+        a->still_steps = 0U;
+        if (a->state == ARM_MOVING) { a->state = ARM_HOLDING; }
+    }
+
+    float s = fsin(a->phi), c = fcos(a->phi);
+    const arm_model_t *m = &a->model;
+    float ig = m->gs * s + m->gc * c;
+    float fr = clampf(a->v_ref / ARM_FRICTION_V, -1.0f, 1.0f);
+    float ifr = (fr >= 0.0f ? m->fp * fr : m->fn * fr) + m->b * a->v_ref;
+    float ia = m->j * a->a_ref;
+    float kp, kd;
+    gains(a, a->state == ARM_HOLDING || cal || failed, &kp, &kd);
+    float ipd = kp * (a->p_ref - a->phi) + kd * (a->v_ref - a->omega);
+    float i = ig + ifr + ia + ipd;
+    float imax = (float)a->live.cur / 1000.0f;
+    bool clipped = fabsf(i) > imax;
+    if (cal) { cal_collect(a, i, clipped, s, c); }
+    else if (!failed) { learn_collect(a, ipd, s, c, fr); }
+    i = clampf(i, -imax, imax);
+    i = soften_regen(a, i, a->omega, in->bus_v);
+
+    /* Arrival: the reference has stopped; wait for the arm to be still. */
+    if (a->state == ARM_MOVING || (a->state == ARM_HOLDING && !a->arrived) ||
+        (cal && !a->arrived)) {
+        float speed = fabsf(a->omega);
+        if (speed > a->peak_omega) { a->peak_omega = speed; }
+        if (!a->traj_active) {
+            float o = (a->phi - a->target) * a->move_dir;
+            if (o > a->overshoot) { a->overshoot = o; }
+            a->still_steps = speed < ARM_STILL_OMEGA ? (uint16_t)(a->still_steps + 1U) : 0U;
+            if (a->still_steps >= ARM_STILL_STEPS ||
+                a->steps - a->traj_end_step >= ARM_ARRIVAL_TIMEOUT) {
+                a->arrived = true;
+                record_arrival(a);
+                if (!cal) { learn_update(a); }
+            }
+        }
+    }
+
+    /* Protection: a stuck or runaway arm becomes a latched fault (brake).
+     * Stuck: 15 deg behind, or the governor has held the reference (5 deg
+     * behind, the arm not catching up) for 300 ms. */
+    bool stuck = fabsf(a->p_ref - a->phi) > ARM_LAG_FAULT || (was_active && scale < 0.1f);
+    a->lag_steps = stuck ? (uint16_t)(a->lag_steps + 1U) : 0U;
+    float vref_abs = fabsf(a->v_ref);
+    float vlimit = (vmax > ARM_CAL_SPEED ? vmax : ARM_CAL_SPEED);
+    if (vref_abs > vlimit) { vlimit = vref_abs; } /* still slowing from an older, higher AVMAX */
+    vlimit += ARM_OVERSPEED_MARGIN;
+    a->fast_steps = fabsf(a->omega) > vlimit ? (uint16_t)(a->fast_steps + 1U) : 0U;
+    if (a->lag_steps >= ARM_LAG_FAULT_STEPS || a->fast_steps >= ARM_OVERSPEED_STEPS) {
+        out->fault = a->fast_steps >= ARM_OVERSPEED_STEPS ? MOTOR_FAULT_OVERSPEED : MOTOR_FAULT_STALL;
+        if (cal) { cal_fail(a, clipped ? ARM_FAIL_CURRENT : ARM_FAIL_STUCK, true); }
+        else { a->running = false; }
+    }
+
+    a->iq = i;
+    a->id = regen_id(a, i, a->omega, in->bus_v);
+    out->iq = a->iq;
+    out->id = a->id;
+}
+
+/* ------------------------------------------------------------ brake */
+
+void joint_arm_brake_start(arm_t *a, const arm_input_t *in)
+{
+    a->braking = true;
+    a->brake_steps = a->brake_still = 0U;
+    if (a->v0 < 1.0f) { a->v0 = in->bus_v; }
+}
+
+void joint_arm_brake_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
+{
+    out->iq = out->id = 0.0f;
+    out->fault = 0U;
+    out->release = false;
+    if (!a->braking) { out->release = true; return; }
+    ++a->brake_steps;
+    a->omega = in->omega;
+    if (a->zero_valid && a->motor.gear) { a->phi = angle_of(a, in->position_counts); }
+    if (!in->feedback_valid) {
+        /* No speed: no damping current this step and no proof the arm is
+         * still. Keep the bridge (motor_control shorts the low sides when
+         * the encoder is gone) until the speed returns or the 30 s limit. */
+        a->iq = a->id = 0.0f;
+        a->brake_still = 0U;
+        out->release = a->brake_steps >= ARM_BRAKE_MAX_STEPS;
+        return;
+    }
+    /* Pure damping: the arm sinks slowly under gravity, no target. */
+    float g = a->model_ready ? gravity_amplitude(&a->model) : 0.0f;
+    float kb = clampf(g / (10.0f * DEG), ARM_BRAKE_KB_MIN, ARM_KD_MAX);
+    float imax = (float)a->live.cur / 1000.0f;
+    float iq = clampf(-kb * a->omega, -imax, imax);
+    iq = soften_regen(a, iq, a->omega, in->bus_v);
+    a->iq = iq;
+    a->id = regen_id(a, iq, a->omega, in->bus_v);
+    out->iq = a->iq;
+    out->id = a->id;
+    a->brake_still = fabsf(a->omega) < 1.0f * DEG ? a->brake_still + 1U : 0U;
+    out->release = a->brake_still >= ARM_BRAKE_STILL_STEPS || a->brake_steps >= ARM_BRAKE_MAX_STEPS;
+}
+
+void joint_arm_brake_end(arm_t *a)
+{
+    a->braking = false;
+    a->iq = a->id = 0.0f;
+}
+
+/* ------------------------------------------------------------ status */
+
+void joint_arm_status(const arm_t *a, arm_status_t *s)
+{
+    bool ok = arm_ok(a);
+    s->state = a->running || a->state == ARM_CAL_FAILED ? a->state : ARM_OFF;
+    s->fail = a->fail;
+    s->bridge = a->running ? ARM_BRIDGE_RUN : (a->braking ? ARM_BRIDGE_BRAKE : ARM_BRIDGE_OFF);
+    s->progress = a->state == ARM_CALIBRATING ? a->progress : (ok ? 100U : 0U);
+    s->ok = ok;
+    s->angle_mdeg = a->zero_valid ? to_mdeg(a->phi) : 0;
+    s->target_mdeg = a->zero_valid ? to_mdeg(a->target) : 0;
+    s->velocity_mdps = to_mdeg(a->omega);
+    s->error_mdeg = a->last_error_mdeg;
+    s->settle_ms = a->last_settle_ms;
+    s->moves = a->active >= 0 ? a->sets[a->active].moves : 0U;
+}
+
+/* ------------------------------------------------------------ store image */
+
+static bool finite_model(const arm_model_t *m)
+{
+    const float v[6] = {m->gs, m->gc, m->fp, m->fn, m->b, m->j};
+    for (int i = 0; i < 6; ++i) { if (!isfinite(v[i]) || fabsf(v[i]) > 1000.0f) { return false; } }
+    return m->j > 0.0f;
+}
+
+bool joint_arm_store_data_valid(const arm_store_data_t *d)
+{
+    if (!d || d->motor < 1U || d->motor > 4U || d->flags > ARM_STORE_ZERO_VALID || d->reserved ||
+        !arm_config_valid(&d->config) || d->load_g < 0 || d->load_g > ARM_LOAD_G_MAX ||
+        d->load_mm < 0 || d->load_mm > ARM_LOAD_MM_MAX) { return false; }
+    for (unsigned i = 0; i < ARM_SET_COUNT; ++i) {
+        const arm_set_t *s = &d->sets[i];
+        if (!s->flags) { continue; }
+        if (s->flags > (ARM_SET_CALIBRATED | ARM_SET_PREDICTED) || s->load_g < 0 ||
+            s->load_g > ARM_LOAD_G_MAX || s->load_mm < 0 || s->load_mm > ARM_LOAD_MM_MAX ||
+            !finite_model(&s->base) || !finite_model(&s->model)) { return false; }
+    }
+    return true;
+}
+
+void joint_arm_export(const arm_t *a, arm_store_data_t *d, const uint32_t uid[3])
+{
+    memset(d, 0, sizeof(*d));
+    memcpy(d->uid, uid, sizeof(d->uid));
+    d->motor = a->stored_motor ? a->stored_motor : a->motor.type;
+    d->flags = a->zero_stored ? ARM_STORE_ZERO_VALID : 0U;
+    d->down_counts = a->down_counts;
+    d->config = a->config;
+    d->load_g = a->load_g;
+    d->load_mm = a->load_mm;
+    memcpy(d->sets, a->sets, sizeof(d->sets));
+}
+
+bool joint_arm_import(arm_t *a, const arm_store_data_t *d, const uint32_t uid[3])
+{
+    if (!joint_arm_store_data_valid(d) || memcmp(d->uid, uid, sizeof(d->uid))) { return false; }
+    a->stored_motor = d->motor;
+    a->zero_stored = (d->flags & ARM_STORE_ZERO_VALID) != 0U;
+    a->zero_valid = false; /* until the position memory confirms the coordinates */
+    a->down_counts = d->down_counts;
+    a->config = a->live = d->config;
+    a->load_g = d->load_g;
+    a->load_mm = d->load_mm;
+    memcpy(a->sets, d->sets, sizeof(a->sets));
+    a->active = -1;
+    a->model_ready = false;
+    return true;
+}

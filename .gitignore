@@ -1,0 +1,16 @@
+# Separate projects with their own repositories
+/dsview/
+/mindstack/
+
+# Build output
+/firmware/build/
+/host/qt/build/
+build/
+*.o
+*.elf
+*.bin
+*.hex
+*.map
+CMakeLists.txt.user*
+*.autosave
+__pycache__/
