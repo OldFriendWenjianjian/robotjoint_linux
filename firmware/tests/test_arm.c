@@ -28,6 +28,10 @@ typedef struct {
     double bus, bus_max, supply;
     double stop_deg;              /* > 0: a hard stop at this angle */
     double push;                  /* N m on the arm from outside (a hand) */
+    double id_torque;             /* extra torque per Iq, per A of |Id| (UE9017 100-6: ~6 %) */
+    double load_friction;         /* gear friction per N m of gravity load (bench: ~0.12) */
+    int flank;                    /* backlash: tooth flank last in contact (+1 / -1) */
+    unsigned flank_changes;       /* times the rotor crossed the backlash to the other flank */
     /* sensing */
     int64_t history[8];
     unsigned tick;
@@ -74,23 +78,30 @@ static void plant_step(plant_t *p, double iq_ref, double id_ref)
     const double dt = 1.0 / 20000.0, tau = 0.00025;
     p->iq += (iq_ref - p->iq) * dt / tau;
     p->id += (id_ref - p->id) * dt / tau;
-    double drive = p->kt * p->iq - 9.80665 * p->moment * sin(p->theta);
+    double kt = p->kt * (1.0 + p->id_torque * fabs(p->id));
+    double drive = kt * p->iq - 9.80665 * p->moment * sin(p->theta);
     if (p->backlash > 0.0) {
         /* Rotor and arm meet through the gear teeth: a stiff contact outside
          * the backlash, nothing inside it. */
         double half = 0.5 * p->backlash, gap = p->theta_r - p->theta;
         double dead = gap > half ? gap - half : (gap < -half ? gap + half : 0.0);
+        int side = dead > 0.0 ? 1 : (dead < 0.0 ? -1 : 0);
+        if (side != 0) {
+            if (p->flank != 0 && side != p->flank) { ++p->flank_changes; }
+            p->flank = side;
+        }
         double tooth = dead != 0.0 ? 3000.0 * dead + p->tooth_damping * (p->omega_r - p->omega) : 0.0;
-        p->omega_r += (p->kt * p->iq - tooth - 0.002 * p->omega_r) / p->rotor * dt;
+        p->omega_r += (kt * p->iq - tooth - 0.002 * p->omega_r) / p->rotor * dt;
         p->theta_r += p->omega_r * dt;
         drive = tooth - 9.80665 * p->moment * sin(p->theta);
     }
     drive += p->push;
-    if (fabs(p->omega) < 1e-4 && fabs(drive) <= p->stiction) {
+    double grip = p->load_friction * fabs(9.80665 * p->moment * sin(p->theta));
+    if (fabs(p->omega) < 1e-4 && fabs(drive) <= p->stiction + grip) {
         p->omega = 0.0;
     } else {
         double dir = fabs(p->omega) >= 1e-4 ? (p->omega > 0 ? 1.0 : -1.0) : (drive > 0 ? 1.0 : -1.0);
-        double next = p->omega + (drive - dir * p->coulomb - p->viscous * p->omega) / p->inertia * dt;
+        double next = p->omega + (drive - dir * (p->coulomb + grip) - p->viscous * p->omega) / p->inertia * dt;
         if (fabs(p->omega) >= 1e-4 && next * p->omega < 0.0) { next = 0.0; } /* friction stops it */
         p->omega = next;
     }
@@ -238,12 +249,15 @@ static void move_and_check(rig_t *r, int32_t target_mdeg, double max_seconds)
     CHECK(arrived(r));
     CHECK(fabs(err) < 1.0);
     CHECK(elapsed < max_seconds);
-    CHECK(r->arm.last_settle_ms <= 150U);
+    /* The low gear arrives only in place (the lock pulls it through the
+     * gear's stiction first). */
+    unsigned settle_max = r->arm.motor.gear < 20U ? 280U : 150U; /* below the 300 ms timeout */
+    CHECK(r->arm.last_settle_ms <= settle_max);
     CHECK(r->arm.overshoot < 2.0 * DEGR);
     CHECK_EQ(r->faults, 0);
-    if (fabs(err) >= 1.0 || r->arm.last_settle_ms > 150U || r->arm.overshoot >= 2.0 * DEGR) {
-        fprintf(stderr, "  move to %d: err %.3f deg settle %u ms overshoot %.3f deg t %.2f s\n",
-                (int)target_mdeg, err, (unsigned)r->arm.last_settle_ms,
+    if (fabs(err) >= 1.0 || r->arm.last_settle_ms > settle_max || r->arm.overshoot >= 2.0 * DEGR) {
+        fprintf(stderr, "  move to %d: err %.3f deg (encoder %.3f) settle %u ms overshoot %.3f deg t %.2f s\n",
+                (int)target_mdeg, err, r->arm.phi / DEGR - target_mdeg / 1000.0, (unsigned)r->arm.last_settle_ms,
                 r->arm.overshoot / DEGR, elapsed);
     }
 }
@@ -712,6 +726,105 @@ static double hold_ripple(rig_t *r, double seconds)
     return hi - lo;
 }
 
+static void test_arrival_no_creep(void)
+{
+    /* UE9017 100-6 with gear friction growing with the load (bench: the
+     * arm stopped 0.25-0.35 deg short at 45-135 deg, then the lock pulled
+     * it in over 1-3 s). It must arrive in place and then not move. */
+    rig_t r;
+    rig_init_motor(&r, ue9017_6(), 0.0, 0.0, 0.90, 0.0);
+    plant_backlash(&r.plant, 0.3);
+    r.plant.load_friction = 0.12;
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 21.0;
+    calibrate_and_check(&r, 0.0, 0.0);
+    arm_config_t c = r.arm.config;
+    c.vmax = c.down = 360U;
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    static const int32_t targets[] = {45000, 0, 90000, 0, 135000, 0, -45000, 0, -90000, 0};
+    double worst_err = 0.0, worst_creep = 0.0, worst_settle = 0.0, worst_lag = 0.0, worst_land = 0.0;
+    for (size_t k = 0; k < sizeof targets / sizeof targets[0]; ++k) {
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, targets[k]), ARM_OK);
+        run(&r, 0.0005, 0);
+        while (r.arm.traj_active && r.time < 600.0) {
+            run(&r, 0.0005, 0);
+            double lag = fabs(r.arm.p_ref - r.arm.phi) / DEGR;
+            if (lag > worst_lag) { worst_lag = lag; }
+            /* The last of the stop (below 60 deg/s): the arm must be with
+             * the reference when it ends (0.6 deg behind on the bench: it
+             * stopped short, then crept). */
+            if (r.arm.stopping && fabs(r.arm.v_ref) < 60.0 * DEGR && lag > worst_land) { worst_land = lag; }
+        }
+        run(&r, 8.0, arrived);
+        CHECK(arrived(&r));
+        double at = r.arm.phi / DEGR, err = fabs(at - targets[k] / 1000.0);
+        double creep = 0.0;
+        for (double end = r.time + 2.0; r.time < end;) {
+            run(&r, 0.0005, 0);
+            double d = fabs(r.arm.phi / DEGR - at);
+            if (d > creep) { creep = d; }
+        }
+        if (err > worst_err) { worst_err = err; }
+        if (creep > worst_creep) { worst_creep = creep; }
+        if (r.arm.last_settle_ms > worst_settle) { worst_settle = r.arm.last_settle_ms; }
+    }
+    CHECK(worst_lag < 0.6);  /* while moving: full-current starts lag a little */
+    CHECK(worst_land < 0.4);
+    CHECK(worst_err < 0.15);  /* in place (ARM_IN_PLACE): gravity braking a rise leaves the
+                                * gear friction at 90 deg (not modelled) ~0.05 deg more */
+    CHECK(worst_creep < 0.03);
+    CHECK(worst_settle < 280.0); /* in place, not the 300 ms timeout */
+    CHECK_EQ(r.faults, 0);
+    fprintf(stderr, "  load friction 0.12: worst lag moving %.3f deg (stopping %.3f), error at arrival %.3f deg, "
+            "creep after it %.3f deg, settle %.0f ms\n", worst_lag, worst_land, worst_err, worst_creep, worst_settle);
+}
+
+static void test_learning_with_id(void)
+{
+    /* UE9017 100-6 at 360 deg/s: the rises hardly cruise, the descents do,
+     * with Id burning what they generate, and Id gives ~6 % more torque per
+     * A of Iq per A of Id (bench). Learning from those samples read a
+     * lighter arm: G 6.0 -> 4.8 A on the bench, every hold arrived short
+     * and crept into place. The learned gravity must stay. */
+    rig_t r;
+    rig_init_motor(&r, ue9017_6(), 0.0, 0.0, 0.90, 0.0);
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 21.0;
+    r.plant.id_torque = 0.06;
+    calibrate_and_check(&r, 0.0, 0.0);
+    double g0 = hypot(r.arm.model.gs, r.arm.model.gc);
+    arm_config_t c = r.arm.config;
+    c.vmax = c.down = 360U;
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    static const int32_t targets[] = {90000, 0, 180000, 0, -90000, 0, -180000, 0, 360000, 0};
+    for (int round = 0; round < 3; ++round) {
+        for (size_t k = 0; k < sizeof targets / sizeof targets[0]; ++k) {
+            move_and_check(&r, targets[k], 8.0);
+            run(&r, 0.3, 0);
+        }
+    }
+    double g1 = hypot(r.arm.model.gs, r.arm.model.gc);
+    CHECK(r.max_abs_id > 3.0); /* the descents did burn with Id */
+    CHECK(fabs(g1 - g0) < 0.05 * g0);
+    /* 180 deg/s: the long rises (0 -> +-180, the full turns) cruise without
+     * Id and are learned (the gate only drops the samples with Id); G still
+     * stays. */
+    c.vmax = c.down = 180U;
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    int learned = 0;
+    for (int round = 0; round < 2; ++round) {
+        for (size_t k = 0; k < sizeof targets / sizeof targets[0]; ++k) {
+            move_and_check(&r, targets[k], 8.0);
+            if (r.arm.learn_xx[0] >= 200.0f) { ++learned; }
+            run(&r, 0.3, 0);
+        }
+    }
+    double g2 = hypot(r.arm.model.gs, r.arm.model.gc);
+    CHECK(learned >= 6);
+    CHECK(fabs(g2 - g0) < 0.05 * g0);
+    CHECK_EQ(r.faults, 0);
+    fprintf(stderr, "  Id torque 6 %%/A: G %.2f -> %.2f A after 30 moves at 360 deg/s, %.2f A after 20 at 180 "
+            "(%d learned G), |Id| max %.1f A\n", g0, g1, g2, learned, r.max_abs_id);
+}
+
 static void test_gear_backlash(void)
 {
     /* UE9017 100-6 with a bare arm and 0.3 deg of gear backlash: the rotor
@@ -723,13 +836,20 @@ static void test_gear_backlash(void)
     plant_backlash(&r.plant, 0.3);
     r.plant.bus = r.plant.bus_max = r.plant.supply = 21.0;
     calibrate_and_check(&r, 0.0, 0.0);
+    double cal_iq = r.max_abs_iq;
+    r.max_abs_iq = 0.0;
     run(&r, 1.0, 0);
     double bottom = hold_ripple(&r, 1.0); /* settled, at rest: the gear carries nothing */
     double worst = 0.0;
     static const int32_t targets[] = {90000, 0, -150000, 0, 180000, 0, 30000, 0};
     double side = 0.0;
+    unsigned crossings = 0U;
     for (size_t k = 0; k < sizeof targets / sizeof targets[0]; ++k) {
+        unsigned before = r.plant.flank_changes;
         move_and_check(&r, targets[k], 5.0);
+        /* The torque never reverses inside a rise or a descent: the rotor
+         * changes flank only near the bottom (where gravity does). */
+        if (r.plant.flank_changes - before > crossings) { crossings = r.plant.flank_changes - before; }
         double held = hold_ripple(&r, 0.5);
         if (k == 0) { side = held; }
         double err = fabs(true_angle_deg(&r) - targets[k] / 1000.0);
@@ -737,10 +857,13 @@ static void test_gear_backlash(void)
     }
     CHECK(bottom < 0.6 && side < 0.6);
     CHECK(worst < 0.6); /* true arm angle: includes the 0.15 deg half backlash and stiction */
-    CHECK(r.max_abs_iq < 9.0);
+    CHECK(cal_iq < 9.0);
+    CHECK(r.max_abs_iq < 9.8); /* moves plan 80 % of the 10 A limit: never at it */
+    CHECK(crossings <= 2U);
     CHECK_EQ(r.faults, 0);
     fprintf(stderr, "  UE9017-6 with 0.3 deg backlash: hold ripple %.2f A (bottom) %.2f A (90 deg), "
-            "worst hold error %.2f deg, |Iq| max %.1f A\n", bottom, side, worst, r.max_abs_iq);
+            "worst hold error %.2f deg, |Iq| max %.1f A (calibration %.1f A), flank changes per move <= %u\n",
+            bottom, side, worst, r.max_abs_iq, cal_iq, crossings);
     /* Quiet hold on while held still at 90 deg; a hand pushes (1.5 N m there,
      * about what is left of 10 A beside gravity;
      * at the bottom 3 N m) for 1.5 s: it gives way a little, is pushed back to its
@@ -781,6 +904,91 @@ static void test_gear_backlash(void)
         fprintf(stderr, "  push %.1f N m at %.0f deg: gives %.2f deg, after 1.5 s %.2f deg off, "
                 "after release %.2f deg max, rests %.2f deg off\n", push, hold_deg, give, locked, back,
                 fabs(true_angle_deg(&r) - hold_deg));
+    }
+    /* ARMHOLD while a hand pushes it (lock built up), the hand lets go at
+     * once: it stays at the new place, no throw back toward the old one. */
+    {
+        r.plant.push = 3.0;
+        run(&r, 1.5, 0);
+        CHECK(fabsf(r.arm.i_hold) > 2.0f);
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_HOLD, 0), ARM_OK);
+        run(&r, 0.0005, 0);
+        CHECK(fabsf(r.arm.i_hold) < 0.1f);
+        double here = r.arm.target / DEGR;
+        r.plant.push = 0.0;
+        double back = 0.0;
+        for (double end = r.time + 2.0; r.time < end;) {
+            run(&r, 0.0005, 0);
+            double d = here - r.arm.phi / DEGR;
+            if (d > back) { back = d; }
+        }
+        CHECK(back < 1.0);
+        CHECK(fabs(r.arm.phi / DEGR - here) < 0.3);
+        CHECK_EQ(r.faults, 0);
+        fprintf(stderr, "  ARMHOLD while pushed at %.2f deg: thrown back %.2f deg on release\n", here, back);
+        move_and_check(&r, 0, 5.0);
+        run(&r, 0.5, 0);
+    }
+    /* Held against an obstacle (target 1.5 deg, a stop at 0.5 deg): the lock
+     * pushes at full strength for 3 s, then settles for 1.5 A + 25 % G of it (no
+     * motor heating at the current limit for good); free again, it gets
+     * to the target with its full strength. */
+    {
+        r.plant.stop_deg = 0.5;
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 1500), ARM_OK);
+        double peak = 0.0;
+        for (double end = r.time + 2.5; r.time < end;) {
+            run(&r, 0.0005, 0);
+            if (fabsf(r.arm.iq) > peak) { peak = fabsf(r.arm.iq); }
+        }
+        run(&r, 5.0, 0);
+        double held = fabsf(r.arm.iq), lock = fabsf(r.arm.i_hold);
+        double free = 1.5 + 0.25 * hypot(r.arm.model.gs, r.arm.model.gc);
+        CHECK(peak > 6.0);
+        CHECK(lock < free + 0.02);
+        CHECK(held < peak - 3.0);
+        r.plant.stop_deg = 0.0;
+        run(&r, 2.0, 0);
+        CHECK(fabs(r.arm.phi / DEGR - 1.5) < 0.2); /* jumps over by ~0.45 deg, back onto stiction */
+        CHECK(r.arm.lock_steps < 6000U);            /* passed its place: full strength again */
+        CHECK_EQ(r.faults, 0);
+        fprintf(stderr, "  against a stop: %.1f A at first, after 7.5 s %.1f A (lock %.2f A, kept %.2f A)\n",
+                peak, held, lock, free);
+        /* Far short of the target (4 deg, stop at 0.5 deg): Kp e alone
+         * would fill the current limit; once spent, the whole correction
+         * is capped too. */
+        move_and_check(&r, 0, 5.0);
+        r.plant.stop_deg = 0.5;
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 4000), ARM_OK);
+        run(&r, 1.0, 0);
+        double early = fabsf(r.arm.iq);
+        run(&r, 7.0, 0);
+        double late = fabsf(r.arm.iq);
+        CHECK(early > 8.0);
+        CHECK(late < free + 2.0); /* free + Kp * 0.5 deg */
+        r.plant.stop_deg = 0.0;
+        run(&r, 3.0, 0);
+        CHECK(fabs(r.arm.phi / DEGR - 4.0) < 0.2);
+        CHECK(r.arm.lock_steps < 6000U);
+        CHECK_EQ(r.faults, 0);
+        fprintf(stderr, "  4 deg short of the target: %.1f A at first, after 8 s %.1f A, freed: at %.2f deg\n",
+                early, late, r.arm.phi / DEGR);
+    }
+    /* Supply drifts up 0.8 V while it holds still: no d-axis burn. */
+    {
+        move_and_check(&r, 0, 5.0);
+        run(&r, 1.0, 0);
+        r.plant.supply += 0.8;
+        double id_max = 0.0;
+        for (double end = r.time + 3.0; r.time < end;) {
+            run(&r, 0.0005, 0);
+            if (fabsf(r.arm.id) > id_max) { id_max = fabsf(r.arm.id); }
+        }
+        double id_end = fabsf(r.arm.id);
+        r.plant.supply -= 0.8;
+        CHECK(id_max < 1.0);  /* a 0.8 V step: brief, 0.2 s to follow it */
+        CHECK(id_end < 0.05);
+        fprintf(stderr, "  supply +0.8 V while still: Id max %.2f A, after 3 s %.2f A\n", id_max, id_end);
     }
     /* STOP at 90 deg: the brake lowers it slowly (the low gear caps the
      * damping; the calibrated gravity is partly carried) and settles. */
@@ -982,5 +1190,7 @@ void test_arm(void)
     test_guards();
     test_no_regen_descent();
     test_gear_backlash();
+    test_learning_with_id();
+    test_arrival_no_creep();
     test_regen_edges();
 }

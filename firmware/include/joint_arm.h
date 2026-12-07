@@ -156,6 +156,7 @@ typedef struct {
     float request_target;
     float phi, omega, iq, id;
     float omega_slow;          /* omega low-passed: the damping a low gear cannot take on omega */
+    float v_ref_slow;          /* v_ref through the same low-pass (compared with omega_slow) */
     float dec_brake;           /* rad/s^2 the reference brakes with right now (ARMHOLD plans with it) */
     bool stopping;             /* braking to the target: keep at it until the target (no re-acceleration) */
     float ipd_out;             /* PD current after the quiet-hold low-pass */
@@ -170,6 +171,8 @@ typedef struct {
     /* arrival */
     bool arrived;
     uint16_t still_steps;
+    float still_phi;            /* where the still run started */
+    uint16_t lock_steps;       /* steps the lock pushed hard without getting the arm back */
     uint32_t steps, traj_end_step;
     float move_start, peak_omega, overshoot, move_dir;
     int32_t last_error_mdeg;

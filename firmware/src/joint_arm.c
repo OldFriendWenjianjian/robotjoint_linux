@@ -23,7 +23,19 @@
 #define ARM_QUIET_ERR   (1.0f * DEG)  /* beyond: pushed, full bandwidth again */
 #define ARM_QUIET_OMEGA (5.0f * DEG)  /* (entered below half of both) */
 #define ARM_HOLD_TI     0.5f    /* s: integral time of the lock while holding */
+#define ARM_ACC_FLOOR   (200.0f * DEG) /* rad/s^2: never planned below (an overloaded arm still moves) */
+#define ARM_JERK_TIME   0.03f   /* s: the acceleration takes this long to change fully */
+#define ARM_SNAP        (0.05f * DEG) /* rad: a stop this short of its target ends on it */
+#define ARM_KEEP_FLANK  2.0f    /* A: least motor torque on the loaded gear flank while planned */
+#define ARM_IN_PLACE    (1.5f * ARM_HOLD_DB)  /* arrived (low gear): what is left is not visible */
+#define ARM_HOLD_TI_IN  0.1f    /* s: from the reference's end to arrival (pulls through the gear's stiction) */
 #define ARM_HOLD_DB     (0.1f * DEG) /* no integration inside: rests there (0.05 deg hunted at 1 Hz on stiction) */
+#define ARM_LOCK_FREE   1.5f    /* A of lock a hold may keep for good (friction), */
+#define ARM_LOCK_FREE_G 0.25f   /* plus this much of the gravity amplitude (model error, learned drift) */
+#define ARM_LOCK_STEPS  ((uint16_t)(3.0f * (float)ARM_RATE_HZ)) /* more, this long, not back: an obstacle */
+#define ARM_LOCK_SPENT_ERR (0.5f * DEG) /* then Kp e + lock is capped at free + Kp times this */
+#define ARM_V0_TAU      0.2f    /* s: the idle bus follows the supply while the arm is still */
+#define ARM_LEARN_ID_MAX 0.5f   /* A of Id beyond which the online learning takes no samples */
 #define ARM_KP_MIN      8.0f
 #define ARM_KD_MIN      0.8f
 #define ARM_FRICTION_V  (2.0f * DEG)
@@ -35,6 +47,8 @@
 #define ARM_OVERSPEED_STEPS     100U   /* 50 ms */
 #define ARM_STILL_OMEGA         (2.0f * DEG)
 #define ARM_STILL_STEPS         60U    /* 30 ms */
+#define ARM_STILL_COUNTS        3.0f   /* encoder counts it may move in them, */
+#define ARM_STILL_DRIFT         (0.01f * DEG) /* or this (fine counts of a high gear) */
 #define ARM_ARRIVAL_TIMEOUT     600U   /* 300 ms after the reference stops */
 #define ARM_CAL_SPEED           (60.0f * DEG)
 #define ARM_CAL_ACC             (600.0f * DEG)
@@ -49,6 +63,8 @@
 #define ARM_SAVE_MOVES          10U
 #define ARM_REGEN_BUS_MARGIN    0.3f   /* V above the idle bus before more d-axis burn */
 #define ARM_REGEN_CRUISE        0.7f   /* descent speed share of the burn limit */
+#define ARM_ID_FALL             2.0f   /* A/s: the bus loop's Id fades this fast moving, */
+#define ARM_ID_FALL_QUIET       40.0f  /* and this fast once the arm is still */
 #define ARM_DEC_DOWN_MIN        (50.0f * DEG)
 
 /* ------------------------------------------------------------ math */
@@ -450,10 +466,20 @@ static void begin_calibration(arm_t *a, const arm_input_t *in)
     a->lag_steps = a->fast_steps = 0U;
 }
 
+static void record_arrival(arm_t *a);
+static void learn_update(arm_t *a);
+
 static void apply_request(arm_t *a, const arm_input_t *in)
 {
     arm_request_t r = a->request;
     a->request = ARM_REQ_NONE;
+    /* Still arriving (low gear, not in place yet): that move is done; keep
+     * its log entry and what it taught before the next one starts. */
+    if (a->state == ARM_HOLDING && !a->arrived && !a->traj_active) {
+        a->arrived = true;
+        record_arrival(a);
+        learn_update(a);
+    }
     if (r == ARM_REQ_CAL) {
         begin_calibration(a, in);
     } else if (r == ARM_REQ_MOVE) {
@@ -469,6 +495,10 @@ static void apply_request(arm_t *a, const arm_input_t *in)
             start_move(a, a->p_ref + a->v_ref * fabsf(a->v_ref) / (2.0f * dec));
             a->state = ARM_MOVING;
         } else {
+            /* Hold here. A lock built against a push would throw the arm
+             * back to the old place once the push ends: drop it. */
+            if (fabsf(a->p_ref - a->phi) > ARM_HOLD_DB) { a->i_hold = 0.0f; }
+            a->lock_steps = 0U;
             a->p_ref = a->target = a->phi;
             a->v_ref = 0.0f;
             a->state = ARM_HOLDING;
@@ -485,8 +515,10 @@ void joint_arm_enter(arm_t *a, const arm_input_t *in)
     a->braking = false;
     a->phi = angle_of(a, in->position_counts);
     a->omega = a->omega_slow = in->omega;
+    a->v_ref_slow = 0.0f;
     a->ipd_out = a->quiet = a->i_hold = 0.0f;
     a->quiet_on = false;
+    a->lock_steps = 0U;
     a->p_ref = a->target = a->phi;
     a->v_ref = a->a_ref = 0.0f;
     a->traj_active = false;
@@ -522,15 +554,100 @@ void joint_arm_leave(arm_t *a, bool aborted)
 
 /* ------------------------------------------------------------ trajectory */
 
-/* Online time-optimal profile: full speed, then brake at dec so the
- * reference reaches the target exactly at zero speed. Re-plans every step. */
+/* Gravity current at phi. */
+static float grav(const arm_t *a, float phi)
+{
+    return a->model.gs * fsin(phi) + a->model.gc * fcos(phi);
+}
+
+/* Smallest dir * gravity between from and to: the worst point for braking
+ * while moving in dir (gravity pulling along the motion). */
+static float min_dir_grav(const arm_t *a, float from, float to, float dir)
+{
+    float amp = sqrtf(a->model.gs * a->model.gs + a->model.gc * a->model.gc);
+    if (amp < 1e-6f) { return 0.0f; }
+    float ph = atan2f(a->model.gc, a->model.gs); /* gravity = amp * sin(phi + ph) */
+    float lo = (from < to ? from : to) + ph, hi = (from < to ? to : from) + ph;
+    float m0 = dir * fsin(lo), m1 = dir * fsin(hi);
+    float worst = m0 < m1 ? m0 : m1;
+    float c = dir > 0.0f ? -0.5f * PI_F : 0.5f * PI_F; /* where dir * sin = -1 */
+    if (c + TWO_PI_F * ceilf((lo - c) / TWO_PI_F) <= hi) { worst = -1.0f; }
+    return amp * worst;
+}
+
+/* Online profile: full speed, then brake so the reference reaches the
+ * target exactly at zero speed. Re-plans every step.
+ * ib > 0 (moves): ib is the current limit (A). The worst-angle limits (85 %
+ * of it less the full gravity: what every move used before) are the floor
+ * ("soft"); above it, per angle, with 80 % of the limit (the rest for the
+ * position loop):
+ * - rising (gravity against the motion): accelerate with what gravity
+ *   leaves here; brake with gravity, the motor still pushing
+ *   >= ARM_KEEP_FLANK;
+ * - descending (gravity along the motion): accelerate with gravity, the
+ *   motor still holding back >= ARM_KEEP_FLANK; brake at the worst-angle
+ *   rate (harder needs a large Id to burn the energy, and Id adds ~6 % of
+ *   torque per A on the UE9017: it over-braked, then the arm overshot the
+ *   bottom 0.15 deg catching up).
+ * The motor's torque never reverses inside a rise or a descent, so the
+ * rotor never crosses the gear's backlash mid-move (braking with the full
+ * current did: the rotor slammed through it and rattled). ib = 0: the
+ * calibration, at its given acceleration, no S-curve. */
 static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, float dec_down,
-                       float brake_av, float dt)
+                       float brake_av, float ib, float dt)
 {
     if (!a->traj_active) { a->v_ref = 0.0f; a->a_ref = 0.0f; return; }
     if (dt <= 0.0f) { a->a_ref = 0.0f; return; } /* governor holds the reference */
     float p = a->p_ref, v = a->v_ref, d = a->target - p, dist = fabsf(d);
     float dir = d >= 0.0f ? 1.0f : -1.0f, speed = fabsf(v);
+    float soft = 0.0f; /* the worst-angle rate (the floor) */
+    float shape = 1.0f; /* braking here vs the planned mean (rises) */
+    if (ib > 0.0f) {
+        float j = a->model.j > 1e-4f ? a->model.j : 1e-4f;
+        float f = a->model.fp > a->model.fn ? a->model.fp : a->model.fn;
+        float amp = sqrtf(a->model.gs * a->model.gs + a->model.gc * a->model.gc);
+        float hard = 0.8f * ib;
+        /* The worst angle: what every move used before. */
+        soft = (0.85f * ib - amp - f) / j;
+        if (soft < ARM_ACC_FLOOR) { soft = ARM_ACC_FLOOR; }
+        float along = -dir * grav(a, p);                  /* gravity here, along the motion */
+        float ahead = min_dir_grav(a, p, a->target, dir); /* least gravity against it ahead */
+        float acc_cap = (hard - f + along) / j;
+        if (along > 0.0f) {
+            float keep = (along - f - ARM_KEEP_FLANK) / j;
+            if (acc_cap > keep) { acc_cap = keep; }
+        }
+        float dec_cap = soft;
+        if (ahead > 0.0f) {
+            /* Gravity's braking changes on the way up (grows to 90 deg,
+             * shrinks past it). The stop is planned with its mean from here
+             * to the target (Simpson, 8 steps): v^2 = 2 * integral is the
+             * fastest that can still stop there. The braking then follows
+             * it point by point (shape: here vs the mean), so it never asks
+             * more than gravity gives there, the motor still pushing
+             * >= ARM_KEEP_FLANK. (The least ahead instead braked a 90 deg
+             * rise from 30 deg on, at a third of what it could.) */
+            float h = (a->target - p) * 0.125f, sum = 0.0f;
+            for (int i = 0; i <= 8; ++i) {
+                float c = (dir * grav(a, p + h * (float)i) - ARM_KEEP_FLANK) / j;
+                if (c < soft) { c = soft; }
+                sum += (i == 0 || i == 8 ? 1.0f : (i & 1 ? 4.0f : 2.0f)) * c;
+            }
+            float mean = sum / 24.0f, here = (dir * grav(a, p) - ARM_KEEP_FLANK) / j;
+            if (here < soft) { here = soft; }
+            float full = (hard + ahead) / j;              /* friction's help not counted */
+            dec_cap = mean < full ? mean : full;
+            shape = here / dec_cap;
+            float full_here = (hard + dir * grav(a, p)) / j;
+            if (shape * dec_cap > full_here) { shape = full_here / dec_cap; }
+        }
+        if (v * dir < 0.0f) { dec_cap = soft; }           /* moving away first: worst angle */
+        if (acc_cap < soft) { acc_cap = soft; }
+        if (dec_cap < soft) { dec_cap = soft; }
+        if (acc > acc_cap) { acc = acc_cap; }
+        if (dec > dec_cap) { dec = dec_cap; }
+        if (dec_down > dec_cap) { dec_down = dec_cap; }
+    }
     if (dist < 2e-4f && speed < dec * ARM_DT * 2.0f) {
         a->p_ref = a->target; a->v_ref = 0.0f; a->a_ref = 0.0f;
         a->traj_active = false;
@@ -553,6 +670,27 @@ static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, 
         if (dv < dec_up_vmax) { dec_up_vmax = dv; }
     }
     dec = down && dec_down < dec_up ? dec_down : dec_up;
+    /* S-curve (moves): the acceleration changes at a bounded rate, so the
+     * motor torque never steps. A step slams the rotor through the gear's
+     * backlash or rings the gear (it clicks): starting from the bottom with
+     * the full current, or a rise braked by gravity (the motor nearly idle)
+     * taking the arm's weight back at once on arrival. Every stop ends with
+     * the deceleration ramping to zero over ARM_JERK_TIME (the tail). */
+    float a_al = a->a_ref * dir; /* acceleration toward the target */
+    float stop_dist = speed * speed / (2.0f * dec), jk = 0.0f, v3 = 0.0f, s3 = 0.0f;
+    if (ib > 0.0f) {
+        jk = (acc > dec ? acc : dec) / ARM_JERK_TIME;
+        v3 = 0.5f * dec * ARM_JERK_TIME;                    /* the tail starts here */
+        s3 = dec * ARM_JERK_TIME * ARM_JERK_TIME / 6.0f;
+        /* From the acceleration now to -dec first (t1), then dec, then the tail. */
+        float t1 = a_al > -dec ? (a_al + dec) / jk : 0.0f;
+        float v1 = speed + a_al * t1 - 0.5f * jk * t1 * t1;
+        float s1 = speed * t1 + 0.5f * a_al * t1 * t1 - jk * t1 * t1 * t1 / 6.0f;
+        if (v1 < 0.0f) { v1 = 0.0f; }
+        float r = v1 / (v3 > 1e-6f ? v3 : 1e-6f);
+        stop_dist = s1 + (r > 1.0f ? (v1 * v1 - v3 * v3) / (2.0f * dec) + s3 : s3 * r * sqrtf(r));
+        if (stop_dist < 0.0f) { stop_dist = 0.0f; }
+    }
     /* Over the top into a descent: reach the top no faster than the descent
      * allows, and slow enough to stop at a target just past it with the
      * descent's deceleration (the planning below only sees this side). */
@@ -568,28 +706,65 @@ static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, 
             if (vlim > v_top) { vlim = v_top; }
         }
     }
-    a->dec_brake = dec;
-    float acc_cmd;
+    /* ARMHOLD plans its stop point with this: the same distance as above. */
+    a->dec_brake = speed > 1e-3f && stop_dist > 1e-6f ? speed * speed / (2.0f * stop_dist) : dec;
+    float acc_al;
     bool braking_to_target = false;
     if (v * dir <= 0.0f && speed > 1e-4f) {
-        acc_cmd = dir * dec;                      /* moving away: stop first */
-    } else if (a->stopping || speed * speed / (2.0f * dec) >= dist - speed * dt) {
+        acc_al = dec;                             /* moving away: stop first */
+    } else if (a->stopping || stop_dist >= dist - speed * dt) {
         /* Once braking, keep braking: the allowed deceleration grows as the
          * speed falls (and past the bottom), so re-testing would flip back
          * to accelerating every few steps. The need stays below it. */
         a->stopping = true;
-        float need = speed * speed / (2.0f * (dist > 1e-6f ? dist : 1e-6f));
-        acc_cmd = -dir * (need < 1.25f * dec ? need : 1.25f * dec);
+        float rest = dist > 1e-6f ? dist : 1e-6f;
+        float need = speed * speed / (2.0f * rest);
+        if (jk > 0.0f) {
+            /* The constant deceleration D that, followed by its tail (D
+             * ramping to zero over T), ends on the target from here:
+             * v^2 / (2 D) + D T^2 / 24 = s. Inside the tail (no such D) and
+             * at its start: a = 2 v^2 / (3 s), the ramp to zero itself. */
+            const float t = ARM_JERK_TIME;
+            float tail = 2.0f * speed * speed / (3.0f * rest);
+            float disc = rest * rest - t * t * speed * speed / 12.0f;
+            need = tail;
+            if (disc > 0.0f) {
+                float dd = (rest - sqrtf(disc)) * 12.0f / (t * t) * shape;
+                if (dd < need) { need = dd; }
+            }
+        }
+        float most = 1.25f * dec * (jk > 0.0f ? shape : 1.0f);
+        acc_al = -(need < most ? need : most);
         braking_to_target = true;
-    } else if (speed > vlim) {
-        float step = (speed - vlim) / dt;
-        acc_cmd = -dir * (step < dec ? step : dec);
     } else {
-        float step = (vlim - speed) / dt;
-        acc_cmd = dir * (step < acc ? step : acc);
+        /* Toward the speed limit; with the S-curve the acceleration fades
+         * out on the way (sqrt(2 jerk dv)), never past it (no chatter). */
+        float dv = vlim - speed, want = fabsf(dv) / dt;
+        if (jk > 0.0f) {
+            float fade = sqrtf(2.0f * jk * fabsf(dv));
+            if (fade < want) { want = fade; }
+        }
+        acc_al = dv < 0.0f ? -(want < dec ? want : dec) : (want < acc ? want : acc);
     }
+    if (jk > 0.0f) {
+        /* Easing off (toward zero) may go twice as fast as building up: a
+         * stop that began late reaches the tail braking harder than planned
+         * and must not run out of speed before the target, and a fade to
+         * the speed limit must not overshoot it (then turn back). */
+        float lo = a_al > 0.0f ? 2.0f * jk : jk, hi = a_al < 0.0f ? 2.0f * jk : jk;
+        acc_al = clampf(acc_al, a_al - lo * dt, a_al + hi * dt);
+    }
+    float acc_cmd = dir * acc_al;
     float v_new = v + acc_cmd * dt;
-    if (braking_to_target && v_new * dir < 0.0f) { v_new = 0.0f; }
+    if (braking_to_target && v_new * dir <= 0.0f) {
+        v_new = 0.0f;
+        /* Out of speed a hair short (the S-curve's rate limit): there. */
+        if (dist < ARM_SNAP) {
+            a->p_ref = a->target; a->v_ref = 0.0f; a->a_ref = 0.0f;
+            a->traj_active = false;
+            return;
+        }
+    }
     a->p_ref = p + 0.5f * (v + v_new) * dt;
     a->v_ref = v_new;
     a->a_ref = acc_cmd;
@@ -615,9 +790,18 @@ static float regen_id(arm_t *a, float iq, float omega, float bus_v)
     }
     if (bus_v > 1.0f) {
         if (a->v0 < 1.0f) { a->v0 = bus_v; } /* idle bus when arm control started */
+        /* A still arm sends nothing back (the windings burn far more than
+         * it could generate), so the bus is the supply: follow it. Or a
+         * supply drifting up, or a low sample at enter, reads as regen and
+         * burns up to 8 A of Id while standing still. */
+        if (fabsf(a->omega_slow) < ARM_QUIET_OMEGA) { a->v0 += (bus_v - a->v0) * (ARM_DT / ARM_V0_TAU); }
         float over = bus_v - (a->v0 + ARM_REGEN_BUS_MARGIN);
+        /* A still arm generates nothing: the bus is back (37 V supply: at
+         * V0 when a descent ends), but 3-4 A of Id faded over 2 s more, and
+         * the arm at the bottom moved with it (0.05-0.3 deg after arrival). */
+        float fall = fabsf(a->omega_slow) < ARM_QUIET_OMEGA ? ARM_ID_FALL_QUIET : ARM_ID_FALL;
         a->id_volt = over > 0.0f ? a->id_volt + over * 20.0f * ARM_DT :
-            a->id_volt - 2.0f * ARM_DT;
+            a->id_volt - fall * ARM_DT;
         a->id_volt = clampf(a->id_volt, 0.0f, ARM_ID_MAX);
     }
     id += a->id_volt;
@@ -831,7 +1015,7 @@ static void learn_update(arm_t *a)
     float *p[6] = {&m->gs, &m->gc, &m->fp, &m->fn, &m->b, &m->j};
     float g = gravity_amplitude(&s->base);
     const float min_xx[6] = {200.0f, 200.0f, 200.0f, 200.0f, 5.0f, 1000.0f};
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 5; ++i) { /* not the inertia (learn_collect) */
         if (a->learn_xx[i] < min_xx[i]) { continue; }
         float delta = 0.5f * a->learn_rx[i] / a->learn_xx[i];
         float scale = fabsf(*p[i]);
@@ -856,16 +1040,23 @@ static void learn_update(arm_t *a)
 static void learn_collect(arm_t *a, float residual, float s, float c, float fr)
 {
     if (a->state != ARM_MOVING || !a->traj_active || fabsf(a->p_ref - a->phi) > 2.0f * DEG) { return; }
+    /* Not while Id burns regenerated energy: the motor then makes more
+     * torque per A of Iq (UE9017 100-6: ~6 % per A of Id, bench), and fast
+     * descents, the only fast moves that cruise, read as a lighter arm
+     * (G 6.0 -> 4.8 A in 20 moves: holds arrived short and crept). Low
+     * gear only: a 36:1 needs its descents to tell gravity from friction. */
+    if (kd_limit(a) < ARM_KD_MAX && fabsf(a->id) > ARM_LEARN_ID_MAX) { return; }
     if (fabsf(a->a_ref) < 1e-3f && fabsf(a->v_ref) > 15.0f * DEG) {
         float x[5] = {s, c, fr > 0.0f ? 1.0f : 0.0f, fr < 0.0f ? -1.0f : 0.0f, a->v_ref};
         for (int i = 0; i < 5; ++i) {
             a->learn_rx[i] += residual * x[i];
             a->learn_xx[i] += x[i] * x[i];
         }
-    } else if (fabsf(a->a_ref) > 100.0f * DEG) {
-        a->learn_rx[5] += residual * a->a_ref;
-        a->learn_xx[5] += a->a_ref * a->a_ref;
     }
+    /* No inertia from moves: the gear friction's growth with the load (not
+     * modelled) read as 5-7 % more or less inertia every move (up / down),
+     * and with full-current starts and gravity braking that is 0.25 deg of
+     * lag at the end of a rise to 90 deg. The calibrated inertia stays. */
     ++a->learn_n;
 }
 
@@ -898,7 +1089,7 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
         /* A few ms without speed (window restart): keep carrying the
          * weight, no PD; a lasting loss is an encoder fault (brake). */
         float imax = (float)a->live.cur / 1000.0f;
-        a->iq = clampf(a->model.gs * fsin(a->phi) + a->model.gc * fcos(a->phi), -imax, imax);
+        a->iq = clampf(a->model.gs * fsin(a->phi) + a->model.gc * fcos(a->phi) + a->i_hold, -imax, imax);
         a->id = 0.0f;
         out->iq = a->iq;
         return;
@@ -924,12 +1115,19 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
         vmax = vmax < ARM_CAL_RETURN_SPEED ? vmax : ARM_CAL_RETURN_SPEED;
         vdown = vdown < vmax ? vdown : vmax;
     }
-    /* Never ask for more acceleration than the current limit allows here. */
-    float amax = (0.85f * (float)a->live.cur / 1000.0f - fabsf(a->model.gs) -
-        (a->model.fp > a->model.fn ? a->model.fp : a->model.fn)) / (a->model.j > 1e-4f ? a->model.j : 1e-4f);
-    if (amax < 200.0f * DEG) { amax = 200.0f * DEG; }
-    if (acc > amax) { acc = amax; }
-    if (dec > amax) { dec = amax; }
+    /* Never ask for more acceleration than the current limit allows: moves
+     * per angle (trajectory), the calibration at the worst angle (its model
+     * is still being found). */
+    float ib = (float)a->live.cur / 1000.0f;
+    if (ib > ARM_I_TOTAL_MAX) { ib = ARM_I_TOTAL_MAX; }
+    if (cal) {
+        float amax = (0.85f * ib - fabsf(a->model.gs) - (a->model.fp > a->model.fn ? a->model.fp : a->model.fn)) /
+            (a->model.j > 1e-4f ? a->model.j : 1e-4f);
+        if (amax < ARM_ACC_FLOOR) { amax = ARM_ACC_FLOOR; }
+        if (acc > amax) { acc = amax; }
+        if (dec > amax) { dec = amax; }
+        ib = 0.0f;
+    }
     float dec_down = dec, brake_av = 0.0f;
     /* The calibration sweep stays at its one speed (the fit needs it); the
      * return to the bottom after the fit already uses the new model. */
@@ -941,7 +1139,7 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     float lag = (a->p_ref - a->phi) * signf(a->v_ref);
     float scale = a->a_ref * a->v_ref < 0.0f ? 1.0f :
         clampf((ARM_LAG_STOP - lag) / (ARM_LAG_STOP - ARM_LAG_FREEZE), 0.0f, 1.0f);
-    trajectory(a, vmax, vdown, acc, dec, dec_down, brake_av, ARM_DT * scale);
+    trajectory(a, vmax, vdown, acc, dec, dec_down, brake_av, ib, ARM_DT * scale);
     if (was_active && !a->traj_active) {
         a->traj_end_step = a->steps;
         a->still_steps = 0U;
@@ -957,8 +1155,16 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     float kp, kd;
     gains(a, a->state == ARM_HOLDING || cal || failed, &kp, &kd);
     slow_speed(a);
+    /* The slow damping compares like with like: the reference speed through
+     * the same 20 ms low-pass. Against the raw v_ref the filter's delay was
+     * an extra (Kd - Kd_raw) * 20 ms of inertia (UE9017 100-6: +1.1 A at
+     * 400 deg/s^2): the arm ran 0.55 deg ahead accelerating and 0.6 deg
+     * behind braking, so it reached the end short, stuck on the gear's
+     * stiction and crept in afterwards. */
+    a->v_ref_slow += (a->v_ref - a->v_ref_slow) * (ARM_SLOW_WC * ARM_DT);
     float d_raw = damping_raw(a, kd, a->v_ref);
-    float ipd = kp * (a->p_ref - a->phi) + d_raw + damping_slow(a, kd, a->v_ref, ig + ifr + ia);
+    float load = ig + ifr + ia + a->i_hold; /* what presses the gear to one side */
+    float ipd = kp * (a->p_ref - a->phi) + d_raw + damping_slow(a, kd, a->v_ref_slow, load);
     /* Quiet hold (low gear, gear pressed by the load): once arrived and
      * still, the whole PD correction is low-passed at 100 rad/s. Otherwise
      * every encoder count kicks the current (~70 mA) and the kicks keep
@@ -972,29 +1178,56 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     bool settled = a->state == ARM_HOLDING && a->arrived && !a->traj_active && !cal && !failed;
     if (!settled || err > ARM_QUIET_ERR || spd > ARM_QUIET_OMEGA) { a->quiet_on = false; }
     else if (err < 0.5f * ARM_QUIET_ERR && spd < 0.5f * ARM_QUIET_OMEGA) { a->quiet_on = true; }
-    a->quiet = a->quiet_on ? gear_share(a, kd, ig + ifr + ia) : 0.0f;
+    a->quiet = a->quiet_on ? gear_share(a, kd, load) : 0.0f;
     a->ipd_out += (ipd - a->ipd_out) * (1.0f - a->quiet * (1.0f - ARM_QUIET_WC * ARM_DT));
     ipd = a->ipd_out;
     float imax = (float)a->live.cur / 1000.0f;
-    /* Lock (low gear, holding after arrival): the error beyond 0.05 deg is
+    /* Lock (low gear, holding after arrival): the error beyond 0.1 deg is
      * integrated, so a lasting push is pushed back until the arm is in its
      * place again, up to the current limit (Kp alone gives way 1 deg per
-     * ~1.6 N m on the UE9017 100-6). Inside 0.05 deg it rests: no hunting
-     * on stiction. Fades out (50 ms) once a move starts. */
-    if (settled && kd_limit(a) < kd) {
+     * ~1.6 N m on the UE9017 100-6). Inside 0.1 deg it rests: no hunting
+     * on stiction. A correction (Kp e + lock) of more than 1.5 A + 25 % of
+     * the gravity amplitude (3 A on the bare UE9017 arm; a normal hold
+     * needs up to ~1.4 A with the model 15 % off) for 3 s without the arm
+     * getting back is an obstacle (a table, an end stop), not a hand: the
+     * lock then fades to that (0.5 s) and the whole correction stops at
+     * that + Kp * 0.5 deg (~4.3 A), instead of heating the motor at the
+     * current limit for good. Back in place, it has its full strength
+     * again. Fades out (50 ms) once a move starts. */
+    float free = ARM_LOCK_FREE + ARM_LOCK_FREE_G * gravity_amplitude(m);
+    /* Arriving: the reference has ended, the arm is not in place yet. The
+     * lock already works then, 5x faster: under load the gear's stiction
+     * (~0.7 A at 45 deg on the UE9017 100-6) stopped the arm 0.3 deg short
+     * and the slow lock pulled it in over 1-3 s after it had "arrived" (a
+     * visible creep). Now it slides in in one go, and arrives only in place. */
+    bool arriving = a->state == ARM_HOLDING && !a->arrived && !a->traj_active && !cal && !failed;
+    if ((settled || arriving) && kd_limit(a) < kd) {
         float e = a->p_ref - a->phi;
         float e_db = e > ARM_HOLD_DB ? e - ARM_HOLD_DB : (e < -ARM_HOLD_DB ? e + ARM_HOLD_DB : 0.0f);
+        if (e_db == 0.0f) { a->lock_steps = 0U; }
+        else if (fabsf(ipd + a->i_hold) > free && a->lock_steps < ARM_LOCK_STEPS) { ++a->lock_steps; }
+        bool spent = a->lock_steps >= ARM_LOCK_STEPS;
         float total = ig + ifr + ia + ipd + a->i_hold;
         /* Unwinds 4x faster than it winds: after a push is released the
          * stored force throws the arm the other way until it is gone. */
-        float ti = a->i_hold * e_db < 0.0f ? 0.25f * ARM_HOLD_TI : ARM_HOLD_TI;
-        if (!(fabsf(total) >= imax && total * e_db > 0.0f)) {
-            a->i_hold = clampf(a->i_hold + kp / ti * e_db * ARM_DT, -imax, imax);
+        float ti = (arriving ? ARM_HOLD_TI_IN : ARM_HOLD_TI) * (a->i_hold * e_db < 0.0f ? 0.25f : 1.0f);
+        float next = a->i_hold + kp / ti * e_db * ARM_DT;
+        bool saturated = fabsf(total) >= imax && total * e_db > 0.0f;
+        bool beyond = spent && fabsf(next) > free && fabsf(next) > fabsf(a->i_hold);
+        if (!saturated && !beyond) { a->i_hold = clampf(next, -imax, imax); }
+        if (spent && fabsf(a->i_hold) > free) {
+            a->i_hold -= (a->i_hold - copysignf(free, a->i_hold)) * (2.0f * ARM_DT);
         }
     } else {
         a->i_hold -= a->i_hold * (20.0f * ARM_DT);
+        a->lock_steps = 0U;
     }
-    float i = ig + ifr + ia + ipd + a->i_hold;
+    float corr = ipd + a->i_hold;
+    if (a->lock_steps >= ARM_LOCK_STEPS) {
+        float cap = free + kp * ARM_LOCK_SPENT_ERR;
+        corr = clampf(corr, -cap, cap);
+    }
+    float i = ig + ifr + ia + corr;
     bool clipped = fabsf(i) > imax;
     if (cal) { cal_collect(a, i, clipped, s, c); }
     else if (!failed) { learn_collect(a, ipd, s, c, fr); }
@@ -1009,8 +1242,16 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
         if (!a->traj_active) {
             float o = (a->phi - a->target) * a->move_dir;
             if (o > a->overshoot) { a->overshoot = o; }
-            a->still_steps = speed < still_omega(a, ARM_STILL_OMEGA) ? (uint16_t)(a->still_steps + 1U) : 0U;
-            if (a->still_steps >= ARM_STILL_STEPS ||
+            /* The speed reads 0 below one count per 2 ms (1.8 deg/s at 6:1):
+             * an arm still crawling at 1.3 deg/s read as still, arrived, and
+             * went on 0.03 deg. Still: hardly a count in the whole 30 ms. */
+            if (a->still_steps == 0U) { a->still_phi = a->phi; }
+            bool still = speed < still_omega(a, ARM_STILL_OMEGA) &&
+                fabsf(a->phi - a->still_phi) <= fmaxf(ARM_STILL_COUNTS * count_omega(a) * 0.002f, ARM_STILL_DRIFT);
+            a->still_steps = still ? (uint16_t)(a->still_steps + 1U) : 0U;
+            /* With the lock (low gear): still is not enough, in place too. */
+            bool in_place = cal || kd_limit(a) >= kd || fabsf(a->p_ref - a->phi) <= ARM_IN_PLACE;
+            if ((a->still_steps >= ARM_STILL_STEPS && in_place) ||
                 a->steps - a->traj_end_step >= ARM_ARRIVAL_TIMEOUT) {
                 a->arrived = true;
                 record_arrival(a);
