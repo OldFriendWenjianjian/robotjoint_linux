@@ -126,6 +126,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),m_session(this)
         if(arm&&ok&&command.startsWith(QStringLiteral("ARMLOAD "))) m_armLoadSent=command.toLatin1();
         if(arm&&ok&&command.startsWith(QStringLiteral("ARMCFG "))) m_armConfigSent=command.toLatin1();
         if(!m_armStep.isEmpty()&&command.toLatin1()==m_armStep) {
+            // The flash save after ARMLOAD/ARMCFG may start after its readback: a motion step
+            // refused as not ready is tried again (2 s in all, waiting for READY=1).
+            if(!ok&&reply.startsWith(QStringLiteral("ERR NOT READY"))&&m_armReadyWait.isValid()&&
+               m_armReadyWait.elapsed()<2000) {
+                m_armSteps.prepend(m_armStep); m_armStep.clear(); m_armTimer->start(50); updateAvailability(); return;
+            }
+            m_armReadyWait.invalidate();
             m_armStep.clear();
             if(ok&&!m_armSteps.isEmpty()) m_armTimer->start(0); else m_armSteps.clear();
         }
@@ -464,7 +471,8 @@ void MainWindow::updateAvailability()
     // caught by a new move or hold; a failed calibration waiting at the bottom can simply be repeated.
     JointProtocol::ArmTelemetry arm;
     const bool armPage=armSupported()&&!m_preview,armKnown=armPage&&JointProtocol::armTelemetry(m_state,&arm);
-    const bool armReady=armPage&&control&&number("MCONF")==1&&!number("FLT",1)&&!number("PFAIL");
+    const bool armSafe=armPage&&control&&!number("FLT",1)&&!number("PFAIL");
+    const bool armReady=armSafe&&number("MCONF")==1;
     const bool armStopped=stopped()&&number("READY")==1;
     const bool armBraking=armKnown&&arm.bridge==JointProtocol::Arm::Braking;
     const bool armMotion=armReady&&armKnown&&arm.calibrated&&(armStopped||(armBraking&&number("READY")==1)||
@@ -474,7 +482,11 @@ void MainWindow::updateAvailability()
     const bool armRunning=JointProtocol::armActive(m_state);
     enabled(m_armMass,armPage&&!armRunning); enabled(m_armDistance,armPage&&!armRunning);
     enabled(m_armSpeed,armPage&&!(armKnown&&arm.state==JointProtocol::Arm::Calibrating));
-    enabled(m_armTarget,armPage); enabled(m_armCalibrate,armReady&&(armStopped||armRetry));
+    // After a reset the device waits for MOTOR n (and, if the position was lost, ZEROPOS): calibration
+    // sends both itself once the user confirms the arm hangs straight down.
+    const bool armRecover=armSafe&&stopped()&&
+        (number("MCONF")==1?number("POSVALID",1)!=1&&!number("PLIM",1):savedModelPending()); // ZEROPOS needs PLIM=0
+    enabled(m_armTarget,armPage); enabled(m_armCalibrate,(armReady&&(armStopped||armRetry))||armRecover);
     enabled(m_armMove,armMotion); enabled(m_armHold,armMotion);
     if(open&&!m_session.fresh()&&m_session.ready()&&!m_state.isEmpty()) m_linkStatus->setText(QStringLiteral("等待实时数据…"));
 }
@@ -869,6 +881,13 @@ void MainWindow::sendMotion()
         send("SPEED "+QByteArray::number(rpm));
     } else if(m_controlTabs->currentIndex()==2) send((m_positionType->currentIndex()==1?QByteArray("MOVE "):QByteArray("POSITION "))+QByteArray::number(m_position->value()));
 }
+bool MainWindow::savedModelPending() const
+{
+    // PROFILE=1: the device kept its model through the reset and only waits for MOTOR n (PROTOCOL.md).
+    const auto type=m_state.value("MTYPE");
+    return number("MCONF")!=1&&m_lastParameters.value("PROFILE")=="1"&&m_lastParameters.value("NVMOTOR")==type&&
+        m_motor->findData(type.toInt())>=0;
+}
 bool MainWindow::armSupported() const
 { return JointProtocol::hasCapability(m_info,QStringLiteral("ARM")); }
 QByteArray MainWindow::armLoad() const
@@ -878,12 +897,11 @@ QByteArray MainWindow::armConfig() const
     const auto value=[this](const char *key,qint64 fallback){
         qint64 n=0; return JointProtocol::integer(m_lastParameters,QString::fromLatin1(key),&n)?n:fallback;
     };
-    // Keep the device's descent limit (ARMVDN, at most the new top speed); 10 A is the firmware default.
+    // No separate descent limit (ARM.md 3.1a): the arm goes down as fast as up, inside what the motor
+    // can burn. Without the fifth value the firmware sets it to the top speed. 10 A is the firmware default.
     const qint64 speed=m_armSpeed->value();
-    qint64 down=0;
-    if(JointProtocol::integer(m_lastParameters,QStringLiteral("ARMVDN"),&down)) down=qBound<qint64>(10,qMin(down,speed),speed);
-    const auto command=JointProtocol::armConfigCommand(speed,value("ARMACC",1500),value("ARMDEC",3000),value("ARMCUR",10000),down);
-    return command.isEmpty()?JointProtocol::armConfigCommand(speed,1500,3000,10000,down):command;
+    const auto command=JointProtocol::armConfigCommand(speed,value("ARMACC",1500),value("ARMDEC",3000),value("ARMCUR",10000));
+    return command.isEmpty()?JointProtocol::armConfigCommand(speed,1500,3000,10000):command;
 }
 bool MainWindow::armLoadPending() const
 {
@@ -894,14 +912,23 @@ bool MainWindow::armLoadPending() const
 }
 bool MainWindow::armConfigPending() const
 {
-    qint64 speed=0;
-    if(JointProtocol::integer(m_lastParameters,"ARMVMAX",&speed)) return speed!=m_armSpeed->value();
+    qint64 speed=0,down=0;
+    if(JointProtocol::integer(m_lastParameters,"ARMVMAX",&speed))
+        // An older separate descent limit (ARMVDN below the top speed) is cleared with the next move.
+        return speed!=m_armSpeed->value()||(JointProtocol::integer(m_lastParameters,"ARMVDN",&down)&&down!=speed);
     return armConfig()!=m_armConfigSent;
 }
 void MainWindow::calibrateArm()
 {
     if(!m_armCalibrate->isEnabled()) return;
-    const auto question=QStringLiteral("摆臂会自己转一整圈，确认周围没有障碍？");
+    // The model is confirmed here too after a reset: name it, the motor on the joint may have been swapped.
+    auto question=QStringLiteral("摆臂垂直向下了吗？\n校准时会转一整圈，周围不能有障碍。");
+    const bool confirmModel=number("MCONF")!=1;
+    const auto type=m_state.value("MTYPE");
+    if(confirmModel) {
+        if(!savedModelPending()) return;
+        question+=QStringLiteral("\n\n电机：%1").arg(m_motor->itemText(m_motor->findData(type.toInt())));
+    }
     const bool confirmed=m_confirm?m_confirm(question):
         QMessageBox::question(this,QStringLiteral("一键校准"),question)==QMessageBox::Yes;
     // The device may have changed while the question was open.
@@ -910,6 +937,13 @@ void MainWindow::calibrateArm()
     // A failed calibration keeps the controller running: ARMLOAD would be refused, and the load
     // inputs were locked since the last ARMCAL wrote it.
     QList<QByteArray> steps;
+    if(number("MCONF")!=1) {
+        // Only the model the user just saw: a reset or swap while the question was open starts over.
+        if(!confirmModel||m_state.value("MTYPE")!=type||!savedModelPending()) return;
+        steps.append("MOTOR "+type.toLatin1());
+    }
+    // Skipped when the position is valid by then (continueArmSequence): the arm hangs down, a sound zero.
+    if(number("MCONF")!=1||number("POSVALID",1)!=1) steps.append("ZEROPOS");
     if(!JointProtocol::armActive(m_state)) steps.append(armLoad());
     steps.append("ARMCAL");
     startArmSequence(steps);
@@ -938,7 +972,17 @@ void MainWindow::continueArmSequence()
     if(!m_session.isOpen()) { cancelArmSequence(); return; }
     // Each step waits for the readback of the previous one.
     if(m_session.busy()) { m_armTimer->start(20); updateAvailability(); return; }
+    // A motion command from standstill waits for READY=1 (at most 2 s): saving ARMLOAD/ARMCFG to flash
+    // and MOTOR n drop it for a moment, and the device refuses motion while not ready.
+    const auto &next=m_armSteps.first();
+    const bool motion=next=="ARMCAL"||next=="ARMHOLD"||next.startsWith("ARM ");
+    if(!motion) m_armReadyWait.invalidate();
+    else if(!m_armReadyWait.isValid()) m_armReadyWait.start();
+    if(motion&&stopped()&&number("READY")!=1&&m_armReadyWait.elapsed()<2000) {
+        m_armTimer->start(50); updateAvailability(); return;
+    }
     m_armStep=m_armSteps.takeFirst();
+    if(m_armStep=="ZEROPOS"&&number("POSVALID",1)==1) { m_armStep.clear(); m_armTimer->start(0); updateAvailability(); return; }
     m_commandResult.clear();
     if(!m_session.requestCommand(m_armStep)) {
         cancelArmSequence();
@@ -948,7 +992,7 @@ void MainWindow::continueArmSequence()
 }
 void MainWindow::cancelArmSequence()
 {
-    m_armSteps.clear(); m_armStep.clear();
+    m_armSteps.clear(); m_armStep.clear(); m_armReadyWait.invalidate();
     if(m_armTimer) m_armTimer->stop();
 }
 void MainWindow::updateArmDisplay()

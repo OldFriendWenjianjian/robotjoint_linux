@@ -140,9 +140,9 @@ static bool parse_arm_config(const char *text, arm_config_t *config)
     if (parse_unsigned_list(text, v, 5U, 60000U)) {
         *config = (arm_config_t){v[0], v[1], v[2], v[3], v[4], 0U};
     } else if (parse_unsigned_list(text, v, 4U, 60000U)) {
-        /* Without a descent limit keep the default, but never above vmax. */
-        arm_config_t d = ARM_CONFIG_DEFAULT;
-        *config = (arm_config_t){v[0], v[1], v[2], v[3], d.down < v[0] ? d.down : v[0], 0U};
+        /* Without a descent limit the arm goes down as fast as it goes up
+         * (the controller still keeps the regeneration inside what it burns). */
+        *config = (arm_config_t){v[0], v[1], v[2], v[3], v[0], 0U};
     } else {
         return false;
     }

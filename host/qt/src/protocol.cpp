@@ -189,7 +189,8 @@ QByteArray armMoveCommand(qint64 millidegrees)
 }
 QByteArray armConfigCommand(qint64 speed, qint64 acceleration, qint64 deceleration, qint64 current, qint64 down)
 {
-    // down = 0: no fifth value, the firmware then uses min(60, vmax) as the descent speed.
+    // down = 0: no fifth value, the firmware then descends as fast as it climbs (vmax); the
+    // regeneration it can burn still limits the descent.
     if (speed < Arm::SpeedMinimum || speed > Arm::SpeedLimit ||
         acceleration < Arm::AccelerationMinimum || acceleration > Arm::AccelerationLimit ||
         deceleration < Arm::AccelerationMinimum || deceleration > Arm::AccelerationLimit ||

@@ -4477,7 +4477,10 @@ bool motor_control_select_motor(motor_type_t motor_type)
     arm_motor_profile(&arm_motor);
     primask = critical_enter();
     joint_arm_set_motor(&g_arm, &arm_motor);
-    joint_arm_restore_zero(&g_arm, !g_position_restore_pending && g_position_restored);
+    /* Same motor again: the coordinates go on, and so does the arm zero (a
+     * ZEROPOS this session already dropped it, the calibration after it set
+     * it again). Only a new motor starts the position memory over. */
+    if (changed_motor) { joint_arm_restore_zero(&g_arm, !g_position_restore_pending && g_position_restored); }
     critical_exit(primask);
     g_profile_restore_pending=g_profile_boot_enabled && g_saved_calibration_state==1U;
     return true;

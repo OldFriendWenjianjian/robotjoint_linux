@@ -40,6 +40,11 @@ public:
     QByteArray positionState;
     qint64 position=0,speed=0,angle=123;
     int busMv=24000,ready=1;
+    bool confirmed=true;        // MCONF; MOTOR n sets it
+    bool saveBlip=false;        // ARMLOAD/ARMCFG drop READY for the next telemetry replies (flash write)
+    bool lateSave=false;        // ... only after one more READY=1 reply (the save starts late)
+    int blip=0, blipDelay=0;
+    QByteArray positionAfterMotor; // positionState once MOTOR n restored (or failed to restore) the position
     qint64 ms=1000;
     // Swing arm (firmware/ARM.md): CAPS ARM plus the TELEM and PARAMS fields.
     bool arm=false,armOk=false;
@@ -71,6 +76,9 @@ private:
         if(command=="INFO") reply=QByteArray("INFO API=1 FWVER=65542 RS485API=1 CANAPI=1 NODE=1 CANID=1 UID=00320024463050172038394D ENCRES=16384 HW=STM32G473 CAPS=TELEM,PARAMS,SPEED,POSITION,CURRENTCFG,TUNE,CALSTORE,PARAMSTORE")+(arm?",ARM":"");
         else if(command=="TELEM") {
             reply="TELEM API=1 MS="+QByteArray::number(ms+=100)+" ST=WAIT MODE=OFF EN=0 MOE=0 START=0 FLT=0 ANG="+QByteArray::number(angle)+" ENC=1 SPDm="+QByteArray::number(speed)+" SPDV=1 POS="+QByteArray::number(position)+" PTGT=0 IQ=0 BUSmV=24000 MOSmC=30000 MOSOK=1 MTYPE=3 MCONF=1 GEAR=6 RMAX=2500 CANOWN=0 PLIM=0 READY=1";
+            reply.replace("PLIM=0","PLIM="+parameters.value("PLIM","0").toLatin1());
+            reply.replace("MTYPE=3","MTYPE="+parameters.value("MTYPE","3").toLatin1());
+            reply.replace("GEAR=6","GEAR="+parameters.value("GEAR","6").toLatin1());
             reply+=positionState;
             if(arm) {
                 if(armBridge==2) reply.replace("ST=WAIT MODE=OFF EN=0 MOE=0","ST=RUN MODE=ARM EN=1 MOE=1");
@@ -81,6 +89,9 @@ private:
             }
             reply.replace("BUSmV=24000","BUSmV="+QByteArray::number(busMv));
             reply.replace("READY=1","READY="+QByteArray::number(ready));
+            if(!confirmed) reply.replace("MCONF=1","MCONF=0").replace("READY=1","READY=0");
+            if(blip>0) {reply.replace("READY=1","READY=0");--blip;}
+            else if(blipDelay>0&&--blipDelay==0) blip=3;
         } else if(command=="PARAMS") {
             auto fields=parameters;
             if(oldFirmware) for(const auto key:{"CFGAPI","NVPARAM","NVSEQ","NVMOTOR","CFGDIRTY","PROFILEAPI","PROFILE"}) fields.remove(key);
@@ -91,18 +102,31 @@ private:
             if(verb=="TUNE"&&refuseTune) reply="ERR TUNE REFUSED";
             else if(arm&&verb=="ARMLOAD"&&armBridge==2) reply="ERR ARMLOAD REQUIRES ARM STOPPED";
             else if(arm&&verb=="ARMCFG"&&armBridge==2&&armState==1) reply="ERR ARMCFG RANGE OR CALIBRATING";
+            else if(arm&&(verb=="ARMCAL"||verb=="ARM")&&armBridge==0&&(blip>0||!ready)) reply="ERR NOT READY; CHECK TELEM READY/ENC/FLT";
             else if(arm&&verb=="ARMLOAD") {
+                if(saveBlip) {if(lateSave) blipDelay=1; else blip=3;}
                 parameters["ARMLOADG"]=QString::fromLatin1(words.value(1));parameters["ARMLOADMM"]=QString::fromLatin1(words.value(2));
                 reply="OK ARMLOAD G="+words.value(1)+" MM="+words.value(2);
             } else if(arm&&verb=="ARMCFG") {
+                if(saveBlip) blip=3;
                 const QStringList keys={"ARMVMAX","ARMACC","ARMDEC","ARMCUR"};
                 for(qsizetype i=0;i<keys.size();++i) parameters[keys[i]]=QString::fromLatin1(words.value(i+1));
+                if(parameters.contains("ARMVDN")) parameters["ARMVDN"]=QString::fromLatin1(words.value(words.size()>5?5:1));
                 reply="OK ARMCFG";
             } else if(arm&&verb=="ARMCAL") {armState=1;armBridge=2;armProgress=0;reply="OK ARMCAL STARTED";}
             else if(arm&&verb=="ARM") {
                 if(!armRefusal.isEmpty()) reply=armRefusal;
                 else {armState=2;armBridge=2;armTarget=words.value(1).toLongLong();reply="OK ARM TARGET="+words.value(1);}
             } else if(arm&&verb=="ARMHOLD") {armState=3;armBridge=2;reply="OK ARMHOLD ANG=12345";}
+            else if(verb=="MOTOR") {
+                confirmed=true;
+                if(!positionAfterMotor.isEmpty()) positionState=positionAfterMotor;
+                if(positionState.contains("POSVALID=0")) ready=0;
+                reply="OK MOTOR TYPE="+words.value(1);
+            } else if(verb=="ZEROPOS") {
+                positionState.replace("POSVALID=0","POSVALID=1").replace("NVPOS=4","NVPOS=2");ready=1;armOk=false;
+                reply="OK ZEROPOS";
+            }
             else if(verb=="STOP") {
                 // A running arm is lowered under a damping brake before PWM turns off.
                 reply=armBridge?"OK STOP ARM BRAKE":"OK STOP PWM OFF";
@@ -450,7 +474,7 @@ private slots:
         window.findChild<QDoubleSpinBox*>("armLoadMass")->setValue(2.0);
         QCOMPARE(QSettings().value("arm/grams").toInt(),2000);
         calibrate->click();QTest::qWait(150);
-        QCOMPARE(questions,QStringList{QStringLiteral("摆臂会自己转一整圈，确认周围没有障碍？")});
+        QCOMPARE(questions,QStringList{QStringLiteral("摆臂垂直向下了吗？\n校准时会转一整圈，周围不能有障碍。")});
         QVERIFY(device.commands.isEmpty());
         answer=true;calibrate->click();
         QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMLOAD 2000 300","ARMCAL"}),1500);
@@ -485,6 +509,128 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMLOAD 2000 300","ARMCAL","ARMCAL"}),1500);
         QCOMPARE(questions.size(),3);
         QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("校准中"),1000);
+    }
+    void armMotionWaitsForReady() {
+        // Saving the load to flash drops READY for a moment: ARMCAL waits for it instead of being refused.
+        QSettings().setValue("arm/grams",500);QSettings().setValue("arm/millimeters",300);
+        Device device;device.enableArm();device.saveBlip=true;
+        device.parameters["ARMLOADG"]="500";device.parameters["ARMLOADMM"]="300";
+        MainWindow window;window.setConfirmation([](const QString &){return true;});attach(window,device);
+        auto *calibrate=window.findChild<QPushButton*>("armCalibrate");
+        QTRY_VERIFY_WITH_TIMEOUT(calibrate->isEnabled(),1000);
+        window.findChild<QDoubleSpinBox*>("armLoadMass")->setValue(0.8);
+        calibrate->click();
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMLOAD 800 300","ARMCAL"}),3000);
+        QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("校准中"),1000);
+        QVERIFY(!window.findChild<QLabel*>("message")->text().contains(QStringLiteral("拒绝")));
+    }
+    void armMotionRetriesLateSave() {
+        // The save starts after the readback (READY=1 seen): the refused ARMCAL is tried again.
+        QSettings().setValue("arm/grams",500);QSettings().setValue("arm/millimeters",300);
+        Device device;device.enableArm();device.saveBlip=true;device.lateSave=true;
+        device.parameters["ARMLOADG"]="500";device.parameters["ARMLOADMM"]="300";
+        MainWindow window;window.setConfirmation([](const QString &){return true;});attach(window,device);
+        auto *calibrate=window.findChild<QPushButton*>("armCalibrate");
+        QTRY_VERIFY_WITH_TIMEOUT(calibrate->isEnabled(),1000);
+        window.findChild<QDoubleSpinBox*>("armLoadMass")->setValue(0.8);
+        calibrate->click();
+        QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("校准中"),4000);
+        QCOMPARE(device.commands.first(),QByteArray("ARMLOAD 800 300"));
+        QVERIFY(device.commands.count("ARMCAL")>=2);
+        QCOMPARE(device.commands.last(),QByteArray("ARMCAL"));
+        QVERIFY(!window.findChild<QLabel*>("message")->text().contains(QStringLiteral("拒绝")));
+    }
+    void armCalibrationAfterReset() {
+        // Reset: the saved model waits for MOTOR n. Calibration confirms it after the arm-down question.
+        Device device;device.enableArm();device.confirmed=false;
+        device.parameters["PROFILE"]="1";device.parameters["ARMLOADG"]="2268";device.parameters["ARMLOADMM"]="600";
+        device.positionState=" POSAPI=1 POSVALID=0 NVPOS=0 POSREST=0 PFAIL=0";
+        device.positionAfterMotor=" POSAPI=1 POSVALID=1 NVPOS=1 POSREST=1 PFAIL=0";
+        QSettings().setValue("arm/grams",2268);QSettings().setValue("arm/millimeters",600);
+        MainWindow window;QStringList questions;
+        window.setConfirmation([&](const QString &question){questions.append(question);return true;});
+        attach(window,device);
+        auto *calibrate=window.findChild<QPushButton*>("armCalibrate");
+        QTRY_VERIFY_WITH_TIMEOUT(calibrate->isEnabled(),1000);
+        QVERIFY(!window.findChild<QPushButton*>("armMove")->isEnabled());
+        calibrate->click();
+        // The position came back with the model: no ZEROPOS.
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"MOTOR 3","ARMLOAD 2268 600","ARMCAL"}),1500);
+        QCOMPARE(questions.size(),1);
+        // The model to be confirmed is named in the question (the motor may have been swapped).
+        QCOMPARE(questions.first(),QStringLiteral("摆臂垂直向下了吗？\n校准时会转一整圈，周围不能有障碍。\n\n电机：86-6 · UE6815"));
+        QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("校准中"),1000);
+    }
+    void armCalibrationNamesSavedModel() {
+        // The joint got another motor, the board still remembers 86-36 · UE6815: the question says so.
+        Device device;device.enableArm();device.confirmed=false;
+        device.parameters["PROFILE"]="1";device.parameters["MTYPE"]="4";device.parameters["NVMOTOR"]="4";device.parameters["GEAR"]="36";
+        device.positionState=" POSAPI=1 POSVALID=1 NVPOS=1 POSREST=1 PFAIL=0";
+        MainWindow window;QStringList questions;bool answer=false;
+        window.setConfirmation([&](const QString &question){questions.append(question);return answer;});
+        attach(window,device);
+        auto *calibrate=window.findChild<QPushButton*>("armCalibrate");
+        QTRY_VERIFY_WITH_TIMEOUT(calibrate->isEnabled(),1000);
+        window.findChild<QComboBox*>("motorModel")->setCurrentIndex(0); // the page's own choice is not what is sent
+        calibrate->click();QTest::qWait(150);
+        QCOMPARE(questions,QStringList{QStringLiteral("摆臂垂直向下了吗？\n校准时会转一整圈，周围不能有障碍。\n\n电机：86-36 · UE6815")});
+        QVERIFY(device.commands.isEmpty()); // "no": the wrong model is not confirmed
+        // The board resets into another saved model while the question is open: nothing is sent.
+        window.setConfirmation([&](const QString &question){
+            questions.append(question);device.parameters["MTYPE"]="3";device.parameters["NVMOTOR"]="3";device.parameters["GEAR"]="6";
+            QTest::qWait(400);return true;});
+        calibrate->click();QTest::qWait(300);
+        QVERIFY(device.commands.isEmpty());
+        QCOMPARE(questions.size(),2);
+    }
+    void armCalibrationRezeroesLostPosition() {
+        // The arm fell while unpowered: the position cannot be restored. Hanging down (confirmed) is the new zero.
+        Device device;device.enableArm();device.confirmed=false;
+        device.parameters["PROFILE"]="1";device.parameters["ARMLOADG"]="2268";device.parameters["ARMLOADMM"]="600";
+        device.positionState=" POSAPI=1 POSVALID=0 NVPOS=0 POSREST=0 PFAIL=0";
+        device.positionAfterMotor=" POSAPI=1 POSVALID=0 NVPOS=4 POSREST=0 PFAIL=0";
+        QSettings().setValue("arm/grams",2268);QSettings().setValue("arm/millimeters",600);
+        MainWindow window;bool answer=false;
+        window.setConfirmation([&](const QString &){return answer;});
+        attach(window,device);
+        auto *calibrate=window.findChild<QPushButton*>("armCalibrate");
+        QTRY_VERIFY_WITH_TIMEOUT(calibrate->isEnabled(),1000);
+        calibrate->click();QTest::qWait(150);
+        QVERIFY(device.commands.isEmpty()); // "no": nothing is confirmed, nothing moves
+        answer=true;calibrate->click();
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"MOTOR 3","ZEROPOS","ARMLOAD 2268 600","ARMCAL"}),1500);
+        // Already confirmed, position still lost (e.g. a failed restore before): ZEROPOS, then calibrate.
+        Device again;again.enableArm();again.parameters["ARMLOADG"]="2268";again.parameters["ARMLOADMM"]="600";
+        again.positionState=" POSAPI=1 POSVALID=0 NVPOS=4 POSREST=0 PFAIL=0";again.ready=0;
+        MainWindow second;second.setConfirmation([](const QString &){return true;});attach(second,again);
+        auto *calibrate2=second.findChild<QPushButton*>("armCalibrate");
+        QTRY_VERIFY_WITH_TIMEOUT(calibrate2->isEnabled(),1000);
+        calibrate2->click();
+        QTRY_COMPARE_WITH_TIMEOUT(again.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 2268 600","ARMCAL"}),1500);
+        // Soft limits on: ZEROPOS would be refused, so there is nothing to start.
+        Device limited;limited.enableArm();limited.parameters["PLIM"]="1";
+        limited.positionState=" POSAPI=1 POSVALID=0 NVPOS=4 POSREST=0 PFAIL=0";limited.ready=0;
+        MainWindow third;third.setConfirmation([](const QString &){return true;});attach(third,limited);
+        QTRY_COMPARE_WITH_TIMEOUT(third.findChild<QLabel*>("armState")->text(),QStringLiteral("关闭"),1000);
+        QTest::qWait(300);
+        QVERIFY(!third.findChild<QPushButton*>("armCalibrate")->isEnabled());
+    }
+    void armCalibrationNeedsSavedModel() {
+        // No model saved on the device (PROFILE=0): the model must be chosen on the parameter page first.
+        Device device;device.enableArm();device.confirmed=false;
+        MainWindow window;window.setConfirmation([](const QString &){return true;});attach(window,device);
+        QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("关闭"),1000);
+        QTest::qWait(300);
+        QVERIFY(!window.findChild<QPushButton*>("armCalibrate")->isEnabled());
+    }
+    void armMoveClearsOldDescentLimit() {
+        // A device with the old 60 deg/s descent limit: the next move sends ARMCFG (4 values, down = top speed).
+        Device device;device.enableArm();device.armOk=true;device.parameters["ARMVDN"]="60";
+        MainWindow window;attach(window,device);
+        auto *move=window.findChild<QPushButton*>("armMove");
+        QTRY_VERIFY_WITH_TIMEOUT(move->isEnabled(),1000);
+        window.findChild<QDoubleSpinBox*>("armTarget")->setValue(30);move->click();
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 180 1200 2400 5000","ARM 30000"}),1500);
     }
     void armMoveWritesSpeedThenTarget() {
         Device device;device.enableArm();device.armOk=true;

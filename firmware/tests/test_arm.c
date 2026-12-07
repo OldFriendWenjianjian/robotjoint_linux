@@ -20,8 +20,14 @@ typedef struct {
     double coulomb, stiction, viscous;
     double offset;                /* counts origin vs true bottom, rad */
     double iq, id;                /* actual currents */
+    double gear, ktm, rph;        /* motor: ratio, datasheet N m/A (peak), phase ohm */
+    double rotor;                 /* kg m^2: rotor inertia at the output */
+    double backlash;              /* rad at the output; > 0: rotor and arm are two masses */
+    double tooth_damping;         /* N m s/rad in the tooth contact (default 1) */
+    double theta_r, omega_r;      /* rotor at the output (two-mass), the encoder side */
     double bus, bus_max, supply;
     double stop_deg;              /* > 0: a hard stop at this angle */
+    double push;                  /* N m on the arm from outside (a hand) */
     /* sensing */
     int64_t history[8];
     unsigned tick;
@@ -32,13 +38,23 @@ static arm_motor_t ue6815(void)
     return (arm_motor_t){0.15f / 1.41421356f, 0.55f, 2.9e-5f, 36U, 4U};
 }
 
-static void plant_init(plant_t *p, double grams, double mm, double efficiency, double offset_deg)
+static arm_motor_t ue9017_6(void)
+{
+    return (arm_motor_t){0.16f / 1.41421356f, 0.1845f, 1.2e-4f, 6U, 1U};
+}
+
+static void plant_init(plant_t *p, const arm_motor_t *motor, double grams, double mm, double efficiency,
+                       double offset_deg)
 {
     memset(p, 0, sizeof(*p));
     double m = grams / 1000.0, d = mm / 1000.0;
+    p->gear = motor->gear;
+    p->ktm = motor->kt_motor;
+    p->rph = motor->r_phase;
     p->moment = 1.1497 * 0.336 + m * d;
-    p->inertia = 0.1774 + m * d * d + 2.9e-5 * 36.0 * 36.0;
-    p->kt = 0.15 / sqrt(2.0) * 36.0 * efficiency;
+    p->rotor = motor->rotor_j * p->gear * p->gear;
+    p->inertia = 0.1774 + m * d * d + p->rotor;
+    p->kt = p->ktm * p->gear * efficiency;
     p->coulomb = 0.35;
     p->stiction = 0.5;
     p->viscous = 0.08;
@@ -48,7 +64,8 @@ static void plant_init(plant_t *p, double grams, double mm, double efficiency, d
 
 static int64_t plant_counts(const plant_t *p)
 {
-    return (int64_t)floor((p->theta - p->offset) * 36.0 * 16384.0 / (2.0 * PI));
+    double encoder = p->backlash > 0.0 ? p->theta_r : p->theta;
+    return (int64_t)floor((encoder - p->offset) * p->gear * 16384.0 / (2.0 * PI));
 }
 
 /* 20 kHz plant step with a 0.25 ms current loop. */
@@ -58,6 +75,17 @@ static void plant_step(plant_t *p, double iq_ref, double id_ref)
     p->iq += (iq_ref - p->iq) * dt / tau;
     p->id += (id_ref - p->id) * dt / tau;
     double drive = p->kt * p->iq - 9.80665 * p->moment * sin(p->theta);
+    if (p->backlash > 0.0) {
+        /* Rotor and arm meet through the gear teeth: a stiff contact outside
+         * the backlash, nothing inside it. */
+        double half = 0.5 * p->backlash, gap = p->theta_r - p->theta;
+        double dead = gap > half ? gap - half : (gap < -half ? gap + half : 0.0);
+        double tooth = dead != 0.0 ? 3000.0 * dead + p->tooth_damping * (p->omega_r - p->omega) : 0.0;
+        p->omega_r += (p->kt * p->iq - tooth - 0.002 * p->omega_r) / p->rotor * dt;
+        p->theta_r += p->omega_r * dt;
+        drive = tooth - 9.80665 * p->moment * sin(p->theta);
+    }
+    drive += p->push;
     if (fabs(p->omega) < 1e-4 && fabs(drive) <= p->stiction) {
         p->omega = 0.0;
     } else {
@@ -72,8 +100,8 @@ static void plant_step(plant_t *p, double iq_ref, double id_ref)
         if (p->omega > 0.0) { p->omega = 0.0; }
     }
     /* Bus: electrical power into the motor; the supply only sources. */
-    double wm = p->omega * 36.0;
-    double power = 0.15 / sqrt(2.0) * p->iq * wm + 1.5 * 0.55 * (p->iq * p->iq + p->id * p->id) + 1.0;
+    double wm = (p->backlash > 0.0 ? p->omega_r : p->omega) * p->gear;
+    double power = p->ktm * p->iq * wm + 1.5 * p->rph * (p->iq * p->iq + p->id * p->id) + 1.0;
     double energy = 0.5 * 470e-6 * p->bus * p->bus - power * dt;
     double floor_energy = 0.5 * 470e-6 * p->supply * p->supply;
     if (energy < floor_energy) { energy = floor_energy; }
@@ -99,18 +127,32 @@ static arm_input_t sense(rig_t *r)
     int64_t old = p->history[p->tick % 4U];
     p->history[p->tick % 4U] = now;
     ++p->tick;
-    double omega = p->tick > 4U ? (double)(now - old) / 0.002 * 2.0 * PI / (16384.0 * 36.0) : 0.0;
+    double omega = p->tick > 4U ? (double)(now - old) / 0.002 * 2.0 * PI / (16384.0 * p->gear) : 0.0;
     return (arm_input_t){now, (float)omega, (float)p->bus, p->tick > 4U};
+}
+
+static void rig_init_motor(rig_t *r, arm_motor_t m, double grams, double mm, double efficiency, double offset_deg)
+{
+    memset(r, 0, sizeof(*r));
+    joint_arm_init(&r->arm);
+    joint_arm_set_motor(&r->arm, &m);
+    plant_init(&r->plant, &m, grams, mm, efficiency, offset_deg);
+    r->plant.theta = 0.0; /* hanging at the true bottom */
+}
+
+/* Two-mass plant: the rotor sits behind the gear backlash, the encoder on the rotor. */
+static void plant_backlash(plant_t *p, double deg)
+{
+    p->backlash = deg * DEGR;
+    if (p->tooth_damping <= 0.0) { p->tooth_damping = 1.0; }
+    p->inertia -= p->rotor;
+    p->theta_r = p->theta;
+    p->omega_r = p->omega;
 }
 
 static void rig_init(rig_t *r, double grams, double mm, double efficiency, double offset_deg)
 {
-    memset(r, 0, sizeof(*r));
-    joint_arm_init(&r->arm);
-    arm_motor_t m = ue6815();
-    joint_arm_set_motor(&r->arm, &m);
-    plant_init(&r->plant, grams, mm, efficiency, offset_deg);
-    r->plant.theta = 0.0; /* hanging at the true bottom */
+    rig_init_motor(r, ue6815(), grams, mm, efficiency, offset_deg);
 }
 
 /* Run for seconds; returns when done() is true or the time is up. */
@@ -213,7 +255,7 @@ static void test_calibration_and_moves(void)
     r.plant.offset = 4.0 * DEGR; /* counts origin 4 deg off the true bottom */
     calibrate_and_check(&r, 500.0, 300.0);
     move_and_check(&r, 90000, 2.0);
-    move_and_check(&r, -90000, 5.0);   /* descent part limited to 60 deg/s */
+    move_and_check(&r, -90000, 5.0);
     move_and_check(&r, 180000, 5.0);
     move_and_check(&r, 0, 5.0);
     move_and_check(&r, 360000, 6.0);
@@ -241,6 +283,15 @@ static void test_calibration_and_moves(void)
     CHECK(fabs(true_angle_deg(&r) - held) < 0.3);
     CHECK(r.plant.bus_max < 30.0);
     CHECK_EQ(r.faults, 0);
+    /* 36:1 never uses the quiet hold or the lock. */
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 90000), ARM_OK);
+    int quiet_steps = 0;
+    for (int k = 0; k < 6000; ++k) {
+        run(&r, 0.0005, 0);
+        if (r.arm.quiet != 0.0f || r.arm.i_hold != 0.0f) { ++quiet_steps; }
+    }
+    CHECK(arrived(&r));
+    CHECK_EQ(quiet_steps, 0);
 }
 
 static void test_heavy_load_regen(void)
@@ -489,6 +540,288 @@ static void test_guards(void)
     CHECK_EQ(out.fault, 0);
 }
 
+/* Peak downward speed over a move, deg/s. */
+static double descent_peak(rig_t *r, int32_t target_mdeg, double seconds)
+{
+    CHECK_EQ(joint_arm_request(&r->arm, ARM_REQ_MOVE, target_mdeg), ARM_OK);
+    double peak = 0.0, end = r->time + seconds;
+    while (r->time < end) {
+        run(r, 0.005, 0);
+        if (sin(r->plant.theta) * r->plant.omega < 0.0 && fabs(r->plant.omega) / DEGR > peak) {
+            peak = fabs(r->plant.omega) / DEGR;
+        }
+        if (arrived(r)) { break; }
+    }
+    CHECK(arrived(r));
+    CHECK(fabs(true_angle_deg(r) - target_mdeg / 1000.0) < 1.0);
+    CHECK(r->arm.overshoot < 2.0 * DEGR);
+    return peak;
+}
+
+static void test_no_regen_descent(void)
+{
+    /* No descent limit, and nothing back into the supply: the bus may rise
+     * no more than a few tenths of a volt on any move. */
+    rig_t r;
+    /* UE9017 100-6, bare arm, 21 V bench supply, top speed 360 deg/s. */
+    rig_init_motor(&r, ue9017_6(), 0.0, 0.0, 0.90, 0.0);
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 21.0;
+    calibrate_and_check(&r, 0.0, 0.0);
+    arm_config_t c = ARM_CONFIG_DEFAULT;
+    CHECK_EQ(c.down, c.vmax); /* no separate descent limit by default */
+    c.vmax = c.down = 360U;
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    r.plant.bus_max = r.plant.bus;
+    move_and_check(&r, 180000, 5.0);
+    double peak = descent_peak(&r, 0, 6.0);
+    move_and_check(&r, -90000, 5.0);
+    double peak2 = descent_peak(&r, 0, 6.0);
+    /* Over the top: it reaches the top no faster than it may descend. */
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 360000), ARM_OK);
+    double over = 0.0, end = r.time + 8.0;
+    run(&r, 0.05, 0);
+    while (!arrived(&r) && r.time < end) {
+        run(&r, 0.0005, 0);
+        double ang = fmod(true_angle_deg(&r), 360.0);
+        if (fabs(ang - 180.0) < 3.0 && fabs(r.plant.omega) / DEGR > over) { over = fabs(r.plant.omega) / DEGR; }
+    }
+    CHECK(arrived(&r));
+    CHECK(over > 100.0 && over < 1.15 * peak);
+    move_and_check(&r, 0, 8.0);
+    CHECK(peak > 120.0 && peak2 > 100.0); /* not the old 60 deg/s */
+    CHECK(r.plant.bus_max - r.plant.supply < 0.5);
+    CHECK(r.max_abs_iq <= 10.0 + 1e-3);
+    CHECK_EQ(r.faults, 0);
+    fprintf(stderr, "  UE9017-6 bare arm: descent %.0f / %.0f deg/s, over the top %.0f deg/s, bus +%.2f V, |Id| max %.1f A\n",
+            peak, peak2, over, r.plant.bus_max - r.plant.supply, r.max_abs_id);
+    /* UE6815 86-36, 2268 g at 600 mm, 16 V bench supply, default speed. */
+    rig_init(&r, 2268.0, 600.0, 0.80, 0.0);
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 16.0;
+    calibrate_and_check(&r, 2268.0, 600.0);
+    r.plant.bus_max = r.plant.bus;
+    move_and_check(&r, 180000, 6.0);
+    peak = descent_peak(&r, 0, 8.0);
+    move_and_check(&r, 90000, 5.0);
+    peak2 = descent_peak(&r, -90000, 8.0);
+    CHECK(peak > 90.0);
+    CHECK(r.plant.bus_max - r.plant.supply < 0.5);
+    CHECK_EQ(r.faults, 0);
+    fprintf(stderr, "  UE6815-36 2268 g@600 mm: descent %.0f / %.0f deg/s, bus +%.2f V, |Id| max %.1f A\n",
+            peak, peak2, r.plant.bus_max - r.plant.supply, r.max_abs_id);
+}
+
+static int g_reaccel; /* steps the reference accelerated again after braking began */
+
+/* Run until arrived; the largest overshoot past the final target, deg. */
+static double run_to_arrival(rig_t *r, double seconds)
+{
+    run(r, 0.0005, 0);
+    double end = r->time + seconds, over = 0.0;
+    bool braking = false;
+    while (!arrived(r) && r->time < end) {
+        run(r, 0.0005, 0);
+        double o = (true_angle_deg(r) - r->arm.target / DEGR) * r->arm.move_dir;
+        if (o > over) { over = o; }
+        float a = r->arm.a_ref * r->arm.move_dir;
+        if (r->arm.traj_active && a < 0.0f) { braking = true; }
+        else if (r->arm.traj_active && braking && a > 0.0f) { ++g_reaccel; }
+    }
+    return over;
+}
+
+static void test_regen_edges(void)
+{
+    /* Found in review: a hold during a fast descent, targets just past the
+     * top and braking a light arm while it climbs fast. None may push the
+     * bus up or make the reference jump to zero speed past its target. */
+    rig_t r;
+    rig_init_motor(&r, ue9017_6(), 0.0, 0.0, 0.90, 0.0);
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 21.0;
+    calibrate_and_check(&r, 0.0, 0.0);
+    arm_config_t c = ARM_CONFIG_DEFAULT;
+    c.vmax = c.down = 360U;
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    move_and_check(&r, 180000, 5.0);
+    r.plant.bus_max = r.plant.bus;
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 0), ARM_OK);
+    double end = r.time + 5.0;
+    while (true_angle_deg(&r) > 120.0 && r.time < end) { run(&r, 0.0005, 0); }
+    double speed = fabs(r.plant.omega) / DEGR;
+    g_reaccel = 0;
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_HOLD, 0), ARM_OK);
+    double over = run_to_arrival(&r, 5.0);
+    CHECK(arrived(&r));
+    CHECK(over < 1.5);
+    CHECK_EQ(g_reaccel, 0);
+    CHECK(fabs(true_angle_deg(&r) - r.arm.target / DEGR) < 0.5);
+    CHECK(r.plant.bus_max - r.plant.supply < 0.5);
+    fprintf(stderr, "  UE9017-6 hold at 120 deg descending at %.0f deg/s: stops at %.1f deg, overshoot %.2f deg, bus +%.2f V\n",
+            speed, true_angle_deg(&r), over, r.plant.bus_max - r.plant.supply);
+
+    /* UE6815 86-36, light load, 360 deg/s: climbs and targets past the top. */
+    rig_init(&r, 500.0, 300.0, 0.80, 0.0);
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 16.0;
+    calibrate_and_check(&r, 500.0, 300.0);
+    c.vmax = c.down = 360U;
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    r.plant.bus_max = r.plant.bus;
+    static const int32_t past[] = {180000, 0, 185000, 0, 200000, 0, -200000, 0, -185000, 0, 360000, 0};
+    double worst = 0.0;
+    g_reaccel = 0;
+    for (size_t k = 0; k < sizeof past / sizeof past[0]; ++k) {
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, past[k]), ARM_OK);
+        double o = run_to_arrival(&r, 8.0);
+        CHECK(arrived(&r));
+        CHECK(fabs(true_angle_deg(&r) - past[k] / 1000.0) < 1.0);
+        if (o > worst) { worst = o; }
+    }
+    CHECK(worst < 2.0);
+    CHECK_EQ(g_reaccel, 0); /* a stop never turns back into accelerating (buzz, gear knock) */
+    CHECK(r.plant.bus_max - r.plant.supply < 0.5);
+    CHECK_EQ(r.faults, 0);
+    fprintf(stderr, "  UE6815-36 500 g@300 mm at 360 deg/s, targets past the top: overshoot %.2f deg, bus +%.2f V, "
+            "re-accelerations %d\n", worst, r.plant.bus_max - r.plant.supply, g_reaccel);
+    /* Heavier arms at the default speed: climbing stops and stops at the bottom. */
+    static const double loads[][2] = {{1000.0, 400.0}, {2268.0, 600.0}};
+    for (size_t l = 0; l < 2; ++l) {
+        rig_init(&r, loads[l][0], loads[l][1], 0.80, 0.0);
+        r.plant.bus = r.plant.bus_max = r.plant.supply = 16.0;
+        calibrate_and_check(&r, loads[l][0], loads[l][1]);
+        g_reaccel = 0;
+        static const int32_t moves[] = {90000, 0, -90000, 0};
+        for (size_t k = 0; k < 4; ++k) {
+            CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, moves[k]), ARM_OK);
+            run_to_arrival(&r, 10.0);
+            CHECK(arrived(&r));
+        }
+        CHECK_EQ(g_reaccel, 0);
+        fprintf(stderr, "  UE6815-36 %.0f g@%.0f mm: re-accelerations while stopping %d\n",
+                loads[l][0], loads[l][1], g_reaccel);
+    }
+}
+
+/* Hold for a while and return the commanded current's peak-to-peak, A. */
+static double hold_ripple(rig_t *r, double seconds)
+{
+    double lo = 1e9, hi = -1e9, end = r->time + seconds;
+    while (r->time < end) {
+        run(r, 0.0005, 0);
+        if (r->arm.iq < lo) { lo = r->arm.iq; }
+        if (r->arm.iq > hi) { hi = r->arm.iq; }
+    }
+    return hi - lo;
+}
+
+static void test_gear_backlash(void)
+{
+    /* UE9017 100-6 with a bare arm and 0.3 deg of gear backlash: the rotor
+     * alone is ~40x lighter than the arm. The controller must not rattle the
+     * rotor in the backlash (it did with the 36:1 damping gain: current at
+     * the limit, calibration fit ruined, loud). */
+    rig_t r;
+    rig_init_motor(&r, ue9017_6(), 0.0, 0.0, 0.90, 0.0);
+    plant_backlash(&r.plant, 0.3);
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 21.0;
+    calibrate_and_check(&r, 0.0, 0.0);
+    run(&r, 1.0, 0);
+    double bottom = hold_ripple(&r, 1.0); /* settled, at rest: the gear carries nothing */
+    double worst = 0.0;
+    static const int32_t targets[] = {90000, 0, -150000, 0, 180000, 0, 30000, 0};
+    double side = 0.0;
+    for (size_t k = 0; k < sizeof targets / sizeof targets[0]; ++k) {
+        move_and_check(&r, targets[k], 5.0);
+        double held = hold_ripple(&r, 0.5);
+        if (k == 0) { side = held; }
+        double err = fabs(true_angle_deg(&r) - targets[k] / 1000.0);
+        if (err > worst) { worst = err; }
+    }
+    CHECK(bottom < 0.6 && side < 0.6);
+    CHECK(worst < 0.6); /* true arm angle: includes the 0.15 deg half backlash and stiction */
+    CHECK(r.max_abs_iq < 9.0);
+    CHECK_EQ(r.faults, 0);
+    fprintf(stderr, "  UE9017-6 with 0.3 deg backlash: hold ripple %.2f A (bottom) %.2f A (90 deg), "
+            "worst hold error %.2f deg, |Iq| max %.1f A\n", bottom, side, worst, r.max_abs_iq);
+    /* Quiet hold on while held still at 90 deg; a hand pushes (1.5 N m there,
+     * about what is left of 10 A beside gravity;
+     * at the bottom 3 N m) for 1.5 s: it gives way a little, is pushed back to its
+     * place (locked), and settles again after the release, no hunting. */
+    for (int side_k = 0; side_k < 2; ++side_k) {
+        double hold_deg = side_k == 0 ? 90.0 : 0.0, push = side_k == 0 ? -1.5 : 3.0;
+        move_and_check(&r, (int32_t)(hold_deg * 1000.0), 5.0);
+        run(&r, 1.0, 0);
+        if (side_k == 0) { CHECK(r.arm.quiet > 0.9f); }
+        else { CHECK(r.arm.quiet == 0.0f); } /* bottom: the gear carries nothing */
+        r.plant.push = push;
+        double give = 0.0, end = r.time + 1.5;
+        bool left_quiet = false;
+        while (r.time < end) {
+            run(&r, 0.0005, 0);
+            double d = fabs(true_angle_deg(&r) - hold_deg);
+            if (d > give) { give = d; }
+            if (r.arm.quiet == 0.0f) { left_quiet = true; }
+        }
+        double locked = fabs(true_angle_deg(&r) - hold_deg);
+        r.plant.push = 0.0;
+        double back = 0.0;
+        end = r.time + 2.0;
+        while (r.time < end) {
+            run(&r, 0.0005, 0);
+            double d = fabs(true_angle_deg(&r) - hold_deg);
+            if (r.time > end - 1.8 && d > back) { back = d; }
+        }
+        double rest = true_angle_deg(&r);
+        run(&r, 1.0, 0);
+        CHECK(left_quiet || give < 1.05); /* quiet ends beyond 1 deg */
+        CHECK(give < 4.0);
+        CHECK(locked < 0.5);  /* pushed back while still pushed (0.15 deg of it is backlash) */
+        CHECK(back < 3.0);
+        CHECK(fabs(true_angle_deg(&r) - hold_deg) < 0.4);
+        CHECK(fabs(true_angle_deg(&r) - rest) < 0.05); /* still: no hunting */
+        CHECK_EQ(r.faults, 0);
+        fprintf(stderr, "  push %.1f N m at %.0f deg: gives %.2f deg, after 1.5 s %.2f deg off, "
+                "after release %.2f deg max, rests %.2f deg off\n", push, hold_deg, give, locked, back,
+                fabs(true_angle_deg(&r) - hold_deg));
+    }
+    /* STOP at 90 deg: the brake lowers it slowly (the low gear caps the
+     * damping; the calibrated gravity is partly carried) and settles. */
+    move_and_check(&r, 90000, 5.0);
+    arm_input_t in = sense(&r);
+    joint_arm_leave(&r.arm, true);
+    joint_arm_brake_start(&r.arm, &in);
+    r.braking = true;
+    double fastest = 0.0, end = r.time + 35.0;
+    while (r.braking && r.time < end) {
+        run(&r, 0.005, 0);
+        if (fabs(r.plant.omega) / DEGR > fastest) { fastest = fabs(r.plant.omega) / DEGR; }
+    }
+    CHECK(!r.braking);
+    CHECK(fabs(true_angle_deg(&r)) < 10.0);
+    CHECK(fastest < 60.0);
+    CHECK(r.arm.brake_steps < 25U * 2000U); /* settled, not the 30 s limit */
+    fprintf(stderr, "  brake from 90 deg: fastest %.0f deg/s, %.1f s, ends at %.1f deg\n",
+            fastest, r.arm.brake_steps / 2000.0, true_angle_deg(&r));
+    /* The same STOP before the zero is known (first calibration): the
+     * damping alone still lowers it slowly. */
+    enter(&r);
+    move_and_check(&r, 150000, 5.0);
+    in = sense(&r);
+    joint_arm_leave(&r.arm, true);
+    r.arm.zero_valid = false;
+    r.arm.model_ready = false;
+    joint_arm_brake_start(&r.arm, &in);
+    r.braking = true;
+    fastest = 0.0;
+    end = r.time + 35.0;
+    while (r.braking && r.time < end) {
+        run(&r, 0.005, 0);
+        if (fabs(r.plant.omega) / DEGR > fastest) { fastest = fabs(r.plant.omega) / DEGR; }
+    }
+    CHECK(fastest < 60.0);
+    CHECK(fabs(true_angle_deg(&r)) < 15.0);
+    fprintf(stderr, "  brake from 150 deg, zero unknown: fastest %.0f deg/s, %.1f s, ends at %.1f deg\n",
+            fastest, r.arm.brake_steps / 2000.0, true_angle_deg(&r));
+}
+
 static void test_prediction(void)
 {
     /* After one calibration, another load is predicted from the fitted
@@ -503,7 +836,7 @@ static void test_prediction(void)
     double kt = 9.80665 * (1.1497 * 0.336 + 0.5 * 0.3) / r.arm.sets[0].base.gs;
     double g_pred = 9.80665 * (1.1497 * 0.336 + 1.0 * 0.4) / kt;
     CHECK(fabs(r.arm.model.gs - g_pred) < 1e-3 * g_pred + 1e-4);
-    plant_init(&r.plant, 1000.0, 400.0, 0.80, 0.0);
+    { arm_motor_t m6815 = ue6815(); plant_init(&r.plant, &m6815, 1000.0, 400.0, 0.80, 0.0); }
     r.plant.theta = 0.0;
     r.plant.offset = 0.0;
     /* keep the found zero: the plant origin is the true bottom */
@@ -609,7 +942,7 @@ static void test_commands(void)
     c = parse("ARMCFG 120 1000 2000 5000");
     CHECK_EQ(c.type, CMD_ARM_CONFIG);
     CHECK_EQ(c.arm_config.vmax, 120);
-    CHECK_EQ(c.arm_config.down, 60);
+    CHECK_EQ(c.arm_config.down, 120); /* no separate descent limit */
     c = parse("ARMCFG 40 1000 2000 5000");
     CHECK_EQ(c.type, CMD_ARM_CONFIG);
     CHECK_EQ(c.arm_config.down, 40);
@@ -647,4 +980,7 @@ void test_arm(void)
     test_brake_from_speed();
     test_speed_change_mid_move();
     test_guards();
+    test_no_regen_descent();
+    test_gear_backlash();
+    test_regen_edges();
 }

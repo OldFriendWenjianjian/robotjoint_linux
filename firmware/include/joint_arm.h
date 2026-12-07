@@ -47,7 +47,7 @@ typedef enum { ARM_BRIDGE_OFF = 0, ARM_BRIDGE_BRAKE = 1, ARM_BRIDGE_RUN = 2 } ar
 
 /* deg/s, deg/s^2, deg/s^2, mA, deg/s (descent speed limit). */
 typedef struct { uint16_t vmax, acc, dec, cur, down, reserved; } arm_config_t;
-#define ARM_CONFIG_DEFAULT {180U, 1500U, 3000U, 10000U, 60U, 0U}
+#define ARM_CONFIG_DEFAULT {180U, 1500U, 3000U, 10000U, 180U, 0U}
 #define ARM_VMAX_LIMIT     360U
 static inline bool arm_config_valid(const arm_config_t *c)
 {
@@ -155,6 +155,13 @@ typedef struct {
     arm_request_t request;
     float request_target;
     float phi, omega, iq, id;
+    float omega_slow;          /* omega low-passed: the damping a low gear cannot take on omega */
+    float dec_brake;           /* rad/s^2 the reference brakes with right now (ARMHOLD plans with it) */
+    bool stopping;             /* braking to the target: keep at it until the target (no re-acceleration) */
+    float ipd_out;             /* PD current after the quiet-hold low-pass */
+    float quiet;               /* 0..1: how far the quiet-hold low-pass acts this step */
+    bool quiet_on;             /* in quiet hold (entered below 0.5 deg / 2.5 deg/s, left above 1 / 5) */
+    float i_hold;              /* A: integral of the hold error (locks the held position against a push) */
     float p_ref, v_ref, a_ref, target;
     bool traj_active;
     uint16_t lag_steps, fast_steps;

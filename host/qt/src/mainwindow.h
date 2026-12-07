@@ -71,6 +71,7 @@ private:
     void exportCommunicationLog();
     void appendLog(const QString &line);
     qint64 number(const QString &key,qint64 fallback=0) const;
+    bool savedModelPending() const;
     bool stopped() const;
     bool controllable() const;
     DeviceSession m_session;
@@ -124,6 +125,7 @@ private:
     QProgressBar *m_armProgress=nullptr;
     QTimer *m_armTimer=nullptr;
     QList<QByteArray> m_armSteps;      // commands still to send, in order
+    QElapsedTimer m_armReadyWait;      // a motion step waiting for READY=1
     QByteArray m_armStep;              // sent, waiting for its result
     QByteArray m_armLoadSent,m_armConfigSent; // last acknowledged, for firmware without the PARAMS fields
     bool m_armAutoLoad=false;          // the connect-time ARMLOAD has been considered
