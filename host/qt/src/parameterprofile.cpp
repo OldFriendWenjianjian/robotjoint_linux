@@ -95,7 +95,7 @@ bool validate(const JointProtocol::Fields &fields, QString *error)
     struct Bound { const char *key; qint64 minimum; qint64 maximum; };
     const Bound bounds[] = {
         {"MTYPE", 1, 4}, {"SKP", 500, 5000}, {"SKI", 0, 10000}, {"PPK", 4, 55},
-        {"ICC", 200, 2000}, {"ICP", 200, 2000}, {"IPT", 0, 1000}, {"IRT", 500, 10000},
+        {"ICC", 200, 40000}, {"ICP", 200, 40000}, {"IPT", 0, 1000}, {"IRT", 500, 10000},
         {"IRATE", 100, 20000}, {"IFRATE", 100, 20000}, {"PVEL", 1, 3570},
         {"PLIM", 0, 1}, {"PMIN", -1000000000, 1000000000},
         {"PMAX", -1000000000, 1000000000}, {"PERF", 0, 1},
@@ -108,6 +108,9 @@ bool validate(const JointProtocol::Fields &fields, QString *error)
     }
     if (values["SWIN"] != 10 && values["SWIN"] != 20 && values["SWIN"] != 40)
         return fail(error, QStringLiteral("速度测量窗口须为 10、20 或 40 ms。"));
+    if (values["ICP"] > JointProtocol::motorCurrentLimit(values["MTYPE"]))
+        return fail(error, QStringLiteral("电流上限超过该型号电机的满值（%1 mA）。")
+                               .arg(JointProtocol::motorCurrentLimit(values["MTYPE"])));
     if (values["ICC"] > values["ICP"])
         return fail(error, QStringLiteral("峰值电流上限不能低于连续电流上限。"));
     if (values["IRATE"] % 100 || values["IFRATE"] % 100)

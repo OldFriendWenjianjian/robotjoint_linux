@@ -90,6 +90,8 @@ typedef struct {
     uint32_t faults;                /* FLT bits (PROTOCOL.md section 8) */
     uint32_t power_flags;           /* PWR bits */
     uint32_t serial;
+    uint32_t can_tec, can_rec;      /* FDCAN error counters (0x2012:01, :02) */
+    uint32_t can_bo, can_lost;      /* bus-off count, RX frames lost since boot (0x2012:03, :04) */
     uint16_t gear, motor, bus_mv, speed_limit_rpm, profile_speed_rpm, current_limit_ma;
     joint_fault_snapshot_t fault_snapshot;
     bool confirmed;      /* model confirmed since reset (statusword bit 14) */

@@ -49,9 +49,13 @@ typedef enum
     CMD_ARM_CAL,      /* ARMCAL */
     CMD_ARM_MOVE,     /* ARM mdeg */
     CMD_ARM_HOLD,     /* ARMHOLD */
-    CMD_ARM_CONFIG,   /* ARMCFG vmax acc dec cur [down] / RESET */
+    CMD_ARM_CONFIG,   /* ARMCFG vmax acc dec cur [down [dump]] / RESET */
     CMD_ARM_LOG,      /* ARMLOG */
     CMD_ARM_FORGET,   /* ARMFORGET */
+    CMD_ARM_SWING,    /* ARMSWING a b (mdeg) */
+    CMD_ARM_BACKLASH, /* ARMBL */
+    CMD_ARM_BL_LOG,   /* ARMBLLOG */
+    CMD_IFSPEED,      /* IFSPEED rpm: encoder-free speed */
     CMD_INVALID
 } joint_command_type_t;
 
@@ -59,8 +63,8 @@ typedef struct
 {
     joint_command_type_t type;
     int32_t speed_mrpm;          /* SPEED / START */
-    int32_t value;               /* POSITION, MOVE, PERF, PVEL, LIMIT min, CANID */
-    int32_t value_max;           /* LIMIT max */
+    int32_t value;               /* POSITION, MOVE, PERF, PVEL, LIMIT min, CANID, ARMSWING a */
+    int32_t value_max;           /* LIMIT max, ARMSWING b */
     uint16_t voltage_limit_permille;
     uint16_t startup_modulation_permille;
     motor_type_t motor_type;
@@ -69,7 +73,7 @@ typedef struct
     motor_position_hold_config_t hold_config;
     arm_config_t arm_config;
     bool has_speed;              /* START rpm given; LIMIT on (true) / OFF (false) */
-    bool use_defaults;           /* HOLDCFG RESET: caller fills the model default */
+    bool use_defaults;           /* HOLDCFG / CURRENT RESET: caller fills the model default */
 } joint_command_t;
 
 /* Parses one line in place (the verb is upper-cased). Unknown or malformed
@@ -79,10 +83,13 @@ joint_command_t joint_command_parse(char *line);
 bool joint_command_is_query(joint_command_type_t type);
 /* Commands that may start or change motion (blocked while CAN owns control). */
 bool joint_command_is_motion(joint_command_type_t type);
-/* ARMCAL, ARM and ARMHOLD (also motion commands). */
+/* ARMCAL, ARM, ARMHOLD, ARMSWING and ARMBL (also motion commands). */
 bool joint_command_is_arm_motion(joint_command_type_t type);
-/* CAN object 0x2020 accepts queries, parameters and the swing-arm commands
- * (arm motion only while CiA 402 does not own control, checked by the
+/* Motion that runs outside CiA 402 and may come over 0x2020: the arm
+ * commands and IFSPEED. */
+bool joint_command_is_local_motion(joint_command_type_t type);
+/* CAN object 0x2020 accepts queries, parameters, the swing-arm commands and
+ * IFSPEED (that motion only while CiA 402 does not own control, checked by the
  * caller). NULL when the command may run, otherwise the reply line. */
 const char *joint_command_can_text_error(joint_command_type_t type);
 

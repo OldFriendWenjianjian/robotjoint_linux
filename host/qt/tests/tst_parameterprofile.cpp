@@ -43,6 +43,21 @@ private slots:
         QVERIFY(!JointParameters::writableKeys().contains("MTYPE"));
     }
 
+    void currentGoesToTheMotorCeiling()
+    {
+        // 86 series (MTYPE 3/4) up to 21 A, 100 series (MTYPE 1/2) up to 40 A.
+        QString error;
+        auto fields = good(); fields["ICC"] = "21000"; fields["ICP"] = "21000";
+        QVERIFY2(!JointParameters::toJson(fields, "device").isEmpty(), "86 series at 21 A");
+        fields["MTYPE"] = "1"; fields["ICC"] = "30000"; fields["ICP"] = "40000";
+        const auto json = JointParameters::toJson(fields, "device");
+        JointProtocol::Fields output;
+        QVERIFY2(JointParameters::fromJson(json, &output, &error), qPrintable(error));
+        QCOMPARE(output.value("ICP"), QString("40000"));
+        QCOMPARE(JointProtocol::motorCurrentLimit(2), qint64(40000));
+        QCOMPARE(JointProtocol::motorCurrentLimit(4), qint64(21000));
+    }
+
     void rejectsInvalidJson_data()
     {
         QTest::addColumn<QByteArray>("json");
@@ -92,6 +107,7 @@ private slots:
         QTest::newRow("speed-mode-limit") << QString("PVEL") << QString("2501");
         QTest::newRow("voltage-mode-limit") << QString("VLIM") << QString("1001");
         QTest::newRow("negative-current") << QString("ICC") << QString("-1");
+        QTest::newRow("above-86-series-ceiling") << QString("ICP") << QString("21001");
     }
 
     void rejectsUnsafeValues()

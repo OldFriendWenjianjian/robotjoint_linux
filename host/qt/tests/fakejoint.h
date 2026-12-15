@@ -22,6 +22,8 @@ public:
     // Fault injection: return true to suppress one outgoing frame.
     std::function<bool(const CanFrame &)> drop;
     bool silent = false;        // nothing is transmitted (cable unplugged)
+    QByteArray uid = "00320024463050172038394D"; // INFO UID
+    QByteArray telemetryExtra;  // appended to TELEM, e.g. " CANTEC=0 CANREC=0 CANBO=0 CANLOST=0"
     bool ignoreDisable = false; // controlword Disable Voltage has no effect; NMT Stop still does
     bool refuseShutdown = false;
     bool faultPersists = false; // Fault Reset is refused (the cause is still present)
@@ -33,10 +35,14 @@ public:
     bool refuseArmStop = false; // the text STOP is answered with an error
     bool armCalibrated = true;
     int armState = 0;           // ARMST
+    bool armSwinging = false;   // ARMSWING: ARMSW 1 while ARMST is 2
     qint32 armTarget = 0;
     int armWatchdogStops = 0;
     qint64 armBrakeUntil = 0;   // ARMBR 1: STOP lowers the arm under a damping brake until then
     QList<qint64> keepalives;   // times of expedited reads of 0x2021
+    // Encoder-free speed (IFSPEED): local motion over 0x2020 like the arm, same watchdog and STOP.
+    bool ifSpeed = false;
+    int ifSpeedWatchdogStops = 0;
     qint64 lastSdo = 0;
 
     quint8 node = 7;
@@ -148,6 +154,10 @@ public:
         if (armMoving() && now - lastSdo > 1500) {
             armState = 0;
             ++armWatchdogStops;
+        }
+        if (ifSpeed && now - lastSdo > 1500) {
+            ifSpeed = false;
+            ++ifSpeedWatchdogStops;
         }
         velocity = 0;
         if (state == State::OperationEnabled && modeDisplay == CanOpen::Mode::ProfileVelocity) {
@@ -494,9 +504,9 @@ private:
 
     QByteArray telemetry() const
     {
-        const bool running = state == State::OperationEnabled || armMoving();
+        const bool running = state == State::OperationEnabled || armMoving() || ifSpeed;
         const char *st = running ? "RUN" : calibrating ? "ALIGN" : state == State::Fault ? "FAULT" : "WAIT";
-        const char *motion = armMoving() ? "ARM" : !running ? "OFF"
+        const char *motion = ifSpeed ? "IFSPEED" : armMoving() ? "ARM" : !running ? "OFF"
             : modeDisplay == CanOpen::Mode::ProfileVelocity ? "SPEED" : "POSITION";
         const bool owned = state == State::ReadyToSwitchOn || state == State::SwitchedOn || state == State::OperationEnabled;
         const auto counts = CanOpen::millidegreesToCounts(position(), 36);
@@ -505,11 +515,12 @@ private:
             + " ANG=123 ENC=1 SPDm=" + QByteArray::number(CanOpen::millidegreesPerSecondToMilliRpm(velocity, 36))
             + " SPDV=1 POS=" + QByteArray::number(counts) + " POSAPI=1 POSVALID=1 NVPOS=1 PTGT=" + QByteArray::number(counts)
             + " IQ=0 BUSmV=24000 MOSmC=30000 MOSOK=1 MTYPE=" + QByteArray::number(model) + " MCONF=" + (confirmed ? "1" : "0")
-            + " GEAR=36 RMAX=2500 CANOWN=" + (owned ? "1" : "0") + " PLIM=" + parameters.value("PLIM").toLatin1() + " READY=1";
+            + " GEAR=36 RMAX=2500 CANOWN=" + (owned ? "1" : "0") + " PLIM=" + parameters.value("PLIM").toLatin1() + " READY=1" + telemetryExtra;
         if (arm)
             text += " ARMST=" + QByteArray::number(armState) + " ARMCALP=0 ARMOK=" + (armCalibrated ? "1" : "0")
                 + " ARMANG=0 ARMTGT=" + QByteArray::number(armTarget) + " ARMVEL=0 ARMERR=0 ARMSETMS=0 ARMN=0 ARMFAIL=0"
-                + " ARMBR=" + (armMoving() ? "2" : armBrakeUntil > now ? "1" : "0");
+                + " ARMBR=" + (armMoving() ? "2" : armBrakeUntil > now ? "1" : "0")
+                + " ARMSW=" + (armSwinging && armState == 2 ? "1" : "0");
         return text;
     }
 
@@ -520,6 +531,8 @@ private:
             if (refuseArmStop) return "ERR BUSY";
             if (armMoving()) armBrakeUntil = now + 600;
             armState = 0;
+            armSwinging = false;
+            ifSpeed = false;
             disable();
             return armBrakeUntil > now ? "OK STOP ARM BRAKE" : "OK STOP PWM OFF";
         }
@@ -533,16 +546,26 @@ private:
         if (state != State::SwitchOnDisabled) return "ERR CAN OWNS CONTROL";
         if (verb == "ARMCAL" && words.size() == 1) {
             armState = 1;
+            armSwinging = false;
             return "OK ARMCAL STARTED";
         }
         if (verb == "ARM" && words.size() == 2) {
             if (!armCalibrated) return "ERR ARM NOT CALIBRATED";
             armState = 2;
+            armSwinging = false;
             armTarget = words[1].toInt();
             return "OK ARM TARGET=" + words[1];
         }
+        if (verb == "ARMSWING" && words.size() == 3) {
+            if (!armCalibrated) return "ERR ARM NOT CALIBRATED";
+            armState = 2;
+            armSwinging = true;
+            armTarget = words[1].toInt();
+            return "OK ARMSWING A=" + words[1] + " B=" + words[2];
+        }
         if (verb == "ARMHOLD" && words.size() == 1) {
             armState = 3;
+            armSwinging = false;
             return "OK ARMHOLD ANG=0";
         }
         return "ERR COMMAND; SEND HELP";
@@ -556,8 +579,8 @@ private:
         QByteArray text;
         if (verb == "INFO") {
             text = "INFO API=1 FWVER=196608 RS485API=1 CANAPI=1 NODE=1 CANID=" + QByteArray::number(node)
-                + " UID=00320024463050172038394D ENCRES=16384 HW=STM32G473 "
-                  "CAPS=TELEM,PARAMS,SPEED,POSITION,CURRENTCFG,TUNE,CALSTORE,PARAMSTORE,PROFILE" + (arm ? ",ARM" : "");
+                + " UID=" + uid + " ENCRES=16384 HW=STM32G473 "
+                  "CAPS=TELEM,PARAMS,SPEED,IFSPEED,POSITION,CURRENTCFG,TUNE,CALSTORE,PARAMSTORE,PROFILE" + (arm ? ",ARM" : "");
         } else if (verb == "PARAMS") {
             auto fields = parameters;
             fields["MCONF"] = confirmed ? "1" : "0";
@@ -579,6 +602,17 @@ private:
                 micro = 0;
                 text = "OK ZEROPOS";
             }
+        } else if (verb == "IFSPEED" && words.size() == 2) {
+            if (state != State::SwitchOnDisabled) text = "ERR CAN OWNS CONTROL";
+            else if (words[1] == "0" && !ifSpeed) text = "OK IFSPEED PRESET RPM=0; PWM OFF";
+            else {
+                ifSpeed = true;
+                text = "OK IFSPEED RPM=" + words[1];
+            }
+        } else if (verb == "STOP" && ifSpeed && !arm) {
+            ifSpeed = false;
+            disable();
+            text = "OK STOP PWM OFF";
         } else if (arm && (verb == "STOP" || verb.startsWith("ARM"))) {
             text = armCommand(words);
         } else {

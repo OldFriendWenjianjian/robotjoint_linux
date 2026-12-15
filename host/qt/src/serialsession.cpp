@@ -92,7 +92,7 @@ void SerialSession::start(Request request)
         m_writeTransaction=true;
         const auto verb=request.text.split(' ').first();
         if (verb=="SPEED"||verb=="START"||verb=="POSITION"||verb=="MOVE"||verb=="HOLD"||
-            verb=="ARM"||verb=="ARMCAL"||verb=="ARMHOLD") m_localMotion=true;
+            verb=="ARM"||verb=="ARMCAL"||verb=="ARMHOLD"||verb=="ARMSWING"||verb=="ARMBL"||verb=="IFSPEED") m_localMotion=true;
     }
     const QByteArray bytes=m_transport!=Transport::TextUart ? JointProtocol::encode(m_node,1,request.seq,request.text) : request.text+'\n';
     const auto written=m_device->write(bytes);
@@ -184,8 +184,8 @@ void SerialSession::consumeReply(const QByteArray &payload,bool framed)
             auto verb=m_active.text.split(' ').first();
             if (verb=="MOVE" || verb=="HOLD") verb="POSITION";
             if (verb=="RESET") verb="RESETTING";
-            // ARMLOG answers with its record line, not with an OK line.
-            expected=verb=="ARMLOG" ? verb : "OK "+verb;
+            // ARMLOG and ARMBLLOG answer with their record line, not with an OK line.
+            expected=verb=="ARMLOG"||verb=="ARMBLLOG" ? verb : "OK "+verb;
             break;
         }
         default: return;
@@ -225,7 +225,8 @@ void SerialSession::complete(const QByteArray &line,bool ok)
     } else if (request.kind==Kind::Command) {
         if (ok && request.text=="STOP") m_explicitStopPending=false;
         emit commandFinished(QString::fromLatin1(request.text),ok,QString::fromLatin1(line));
-        if (ok && request.text=="RESET") {
+        // "OK RESETTING SOFT": the device cleared a communication fault without resetting, the link stays.
+        if (ok && request.text=="RESET" && !line.endsWith(" SOFT")) {
             emit logMessage(QStringLiteral("设备复位已确认；重新连接后需再次确认电机型号"));
             stopAndClose(); return;
         }

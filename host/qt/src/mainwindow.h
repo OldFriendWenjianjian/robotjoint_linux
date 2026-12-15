@@ -20,6 +20,7 @@ class QProgressBar;
 class QTimer;
 class AngleGauge;
 class TrendPlot;
+class FirmwareFlasher;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -37,10 +38,15 @@ private:
     bool armSupported() const;
     QByteArray armLoad() const;
     QByteArray armConfig() const;
+    qint64 armCurrent() const;
     bool armLoadPending() const;
     bool armConfigPending() const;
     void calibrateArm();
+    void fitArmPage();
     void moveArm();
+    void swingArm();
+    void measureBacklash();
+    void startArmMotion(const QByteArray &command);
     void startArmSequence(const QList<QByteArray> &steps);
     void continueArmSequence();
     void cancelArmSequence();
@@ -69,6 +75,8 @@ private:
     void saveConnectionSettings();
     void updateLinkDetails();
     void exportCommunicationLog();
+    void flashFirmware();
+    void flashFinished(bool ok,const QString &message);
     void appendLog(const QString &line);
     qint64 number(const QString &key,qint64 fallback=0) const;
     bool savedModelPending() const;
@@ -82,10 +90,13 @@ private:
     QList<QPushButton*> m_writeButtons;
     QComboBox *m_ports=nullptr,*m_transport=nullptr,*m_motor=nullptr;
     QComboBox *m_canChannel=nullptr;
-    QComboBox *m_positionType=nullptr,*m_performance=nullptr,*m_speedWindow=nullptr;
+    QComboBox *m_positionType=nullptr,*m_performance=nullptr,*m_speedWindow=nullptr,*m_speedSource=nullptr,*m_speedDirection=nullptr;
     QCheckBox *m_limitEnabled=nullptr;
     QDoubleSpinBox *m_displayGear=nullptr;
-    QPushButton *m_downloadProfile=nullptr;
+    QPushButton *m_downloadProfile=nullptr,*m_applyModel=nullptr;
+    QTabWidget *m_parameterTabs=nullptr;
+    QWidget *m_motorPage=nullptr;
+    bool m_autoModelSent=false;        // the model saved on the board was confirmed since the last reset
     int m_layoutMode=-1;
     bool m_profileDownload=false;
     QLabel *m_endpointLabel=nullptr,*m_baud=nullptr,*m_channelLabel=nullptr;
@@ -118,16 +129,26 @@ private:
     int m_parameterWriteIndex=-1,m_importedMotor=0;
     bool m_parameterWriteAck=false,m_parameterSaveRequested=false;
     JointProtocol::Fields m_info;
-    QWidget *m_armPage=nullptr,*m_motionNote=nullptr;
-    QDoubleSpinBox *m_armMass=nullptr,*m_armTarget=nullptr;
-    QSpinBox *m_armDistance=nullptr,*m_armSpeed=nullptr;
-    QPushButton *m_armCalibrate=nullptr,*m_armMove=nullptr,*m_armHold=nullptr;
-    QProgressBar *m_armProgress=nullptr;
+    QWidget *m_armPage=nullptr,*m_backlashPage=nullptr,*m_motionNote=nullptr;
+    QDoubleSpinBox *m_armMass=nullptr,*m_armTarget=nullptr,*m_armSwingA=nullptr,*m_armSwingB=nullptr;
+    QSpinBox *m_armDistance=nullptr,*m_armSpeed=nullptr,*m_armDump=nullptr;
+    QPushButton *m_armCalibrate=nullptr,*m_armMove=nullptr,*m_armSwing=nullptr,*m_armHold=nullptr;
+    QProgressBar *m_armProgress=nullptr,*m_backlashProgress=nullptr;
+    QPushButton *m_backlashStart=nullptr;
     QTimer *m_armTimer=nullptr;
     QList<QByteArray> m_armSteps;      // commands still to send, in order
     QElapsedTimer m_armReadyWait;      // a motion step waiting for READY=1
     QByteArray m_armStep;              // sent, waiting for its result
     QByteArray m_armLoadSent,m_armConfigSent; // last acknowledged, for firmware without the PARAMS fields
     bool m_armAutoLoad=false;          // the connect-time ARMLOAD has been considered
+    FirmwareFlasher *m_flasher=nullptr;
+    QPushButton *m_flash=nullptr;
+    bool m_reconnectAfterFlash=false;
+    int m_reconfirmModel=0;            // MOTOR n to send again after a flash (it was confirmed before)
+    QString m_reconfirmUid;            // ... only to this device
+    int m_flashRun=0;                  // the reconnect after an older flash does nothing
+    QString m_flashResult;             // shown again after the reconnect, until the next command
+    bool m_reconfirming=false;         // a MOTOR n the console sent by itself is pending
+    qint64 m_reconfirmUntil=0;        // m_receiveClock ms
     std::function<bool(const QString &)> m_confirm;
 };

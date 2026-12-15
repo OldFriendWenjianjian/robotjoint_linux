@@ -2,6 +2,11 @@
 
 #include <QByteArray>
 #include <QMetaType>
+#include <QString>
+
+// A CAN adapter as the session remembers it: the serial number survives the
+// ttyACMx renumbering of a USB re-enumeration.
+struct CanAdapterRef { QString port, serial; };
 
 // Classic CAN 2.0 frame (0..8 data bytes). Extended identifiers are only
 // received from other bus users and are ignored by the joint session.

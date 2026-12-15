@@ -90,6 +90,7 @@ private slots:
     void refusedEnableLeavesDriveDisabled();
     void textCommandsUseDomainObject();
     void lostSdoRepliesAreRetried();
+    void firmwareCanCountersAreLogged();
     void lostSegmentReplyIsRepeated();
     void silentNodeIsDetected();
     void stoppedNodeIsIdentified();
@@ -99,6 +100,8 @@ private slots:
     void faultResetUsesRisingEdge();
     void closeDisablesOnlyOwnMotion();
     void armMotionIsKeptAliveAndStopped();
+    void armSwingIsKeptAliveUntilStopped();
+    void encoderFreeSpeedIsKeptAliveUntilStopped();
     void armStopFallsBackToNmtStop();
     void armStopCoversCommandInFlight();
     void rebootRestartsNode();
@@ -660,6 +663,82 @@ void CanSessionTests::armMotionIsKeptAliveAndStopped()
     QVERIFY(bench.session.isOpen());
 }
 
+void CanSessionTests::armSwingIsKeptAliveUntilStopped()
+{
+    // ARMSWING goes back and forth until stopped (minutes): the 0x2021 keepalive runs all along.
+    Bench bench([](FakeJoint &joint) { joint.arm = true; });
+    QSignalSpy finished(&bench.session, &CanSession::commandFinished);
+    QSignalSpy telemetry(&bench.session, &CanSession::telemetryReceived);
+    QVERIFY(bench.command("ARMSWING -30000 30000", finished));
+    QVERIFY(succeeded(finished));
+    QCOMPARE(reply(finished), QByteArray("OK ARMSWING A=-30000 B=30000"));
+    QVERIFY(bench.joint.console.contains("ARMSWING -30000 30000"));
+    QVERIFY(bench.joint.controlwords.isEmpty());
+    QVERIFY(waitUntil([&] { return fields(telemetry).value("ARMSW") == QStringLiteral("1"); }, 1000));
+    QVERIFY(JointProtocol::armActive(fields(telemetry)));
+
+    const auto from = bench.joint.keepalives.size();
+    spin(3200);
+    const auto reads = bench.joint.keepalives.mid(from);
+    QVERIFY2(reads.size() >= 12, qPrintable(QString::number(reads.size())));
+    for (qsizetype i = 1; i < reads.size(); ++i) QVERIFY(reads.at(i) - reads.at(i - 1) <= 300);
+    QVERIFY(bench.joint.armSwinging);
+    QCOMPARE(bench.joint.armState, 2);
+    QCOMPARE(bench.joint.armWatchdogStops, 0);
+
+    // STOP ends the swing through the text channel, like a move.
+    bench.session.emergencyStop();
+    QVERIFY(waitUntil([&] { return finished.last().at(0).toString() == QStringLiteral("STOP"); }, 1000));
+    QVERIFY(succeeded(finished));
+    QCOMPARE(bench.joint.armState, 0);
+    QVERIFY(!bench.joint.armSwinging);
+    QVERIFY(bench.joint.console.indexOf("STOP") > bench.joint.console.indexOf("ARMSWING -30000 30000"));
+    QVERIFY(waitUntil([&] { return fields(telemetry).value("ARMSW") == QStringLiteral("0"); }, 1500));
+    QVERIFY(bench.session.isOpen());
+}
+
+void CanSessionTests::encoderFreeSpeedIsKeptAliveUntilStopped()
+{
+    // IFSPEED runs without the encoder over 0x2020 like the arm: no CiA 402 control, kept alive by
+    // the 0x2021 reads as long as it runs, ended by the text STOP.
+    Bench bench;
+    QSignalSpy finished(&bench.session, &CanSession::commandFinished);
+    QSignalSpy telemetry(&bench.session, &CanSession::telemetryReceived);
+    QVERIFY(bench.command("IFSPEED 100", finished));
+    QVERIFY(succeeded(finished));
+    QCOMPARE(reply(finished), QByteArray("OK IFSPEED RPM=100"));
+    QVERIFY(bench.joint.console.contains("IFSPEED 100"));
+    QVERIFY(bench.joint.controlwords.isEmpty());
+    QVERIFY(waitUntil([&] { return fields(telemetry).value("MODE") == QStringLiteral("IFSPEED"); }, 1000));
+    QVERIFY(JointProtocol::localMotionActive(fields(telemetry)));
+    QVERIFY(!JointProtocol::armActive(fields(telemetry)));
+
+    const auto from = bench.joint.keepalives.size();
+    spin(3200);
+    const auto reads = bench.joint.keepalives.mid(from);
+    QVERIFY2(reads.size() >= 12, qPrintable(QString::number(reads.size())));
+    for (qsizetype i = 1; i < reads.size(); ++i) QVERIFY(reads.at(i) - reads.at(i - 1) <= 300);
+    QVERIFY(bench.joint.ifSpeed);
+    QCOMPARE(bench.joint.ifSpeedWatchdogStops, 0);
+
+    // A new speed while it runs goes the same way.
+    QVERIFY(bench.command("IFSPEED -50", finished));
+    QVERIFY(succeeded(finished));
+    QCOMPARE(reply(finished), QByteArray("OK IFSPEED RPM=-50"));
+
+    bench.session.emergencyStop();
+    QVERIFY(waitUntil([&] { return finished.last().at(0).toString() == QStringLiteral("STOP"); }, 1000));
+    QVERIFY(succeeded(finished));
+    QVERIFY(!bench.joint.ifSpeed);
+    QVERIFY(bench.joint.console.lastIndexOf("STOP") > bench.joint.console.indexOf("IFSPEED -50"));
+    QVERIFY(waitUntil([&] { return fields(telemetry).value("MODE") == QStringLiteral("OFF"); }, 1500));
+    QVERIFY(!JointProtocol::localMotionActive(fields(telemetry)));
+    const auto stopped = bench.joint.keepalives.size();
+    spin(600);
+    QCOMPARE(bench.joint.keepalives.size(), stopped);
+    QVERIFY(bench.session.isOpen());
+}
+
 void CanSessionTests::armStopFallsBackToNmtStop()
 {
     Bench bench([](FakeJoint &joint) { joint.arm = true; joint.refuseArmStop = true; });
@@ -752,6 +831,26 @@ void CanSessionTests::invalidNodeNeverSends()
     QVERIFY(!session.busy());
     QVERIFY(sent.isEmpty());
     QCOMPARE(errors.size(), 1);
+}
+
+void CanSessionTests::firmwareCanCountersAreLogged()
+{
+    Bench bench([](FakeJoint &joint) { joint.telemetryExtra = " CANTEC=0 CANREC=0 CANBO=0 CANLOST=0"; });
+    QStringList logs;
+    QObject::connect(&bench.session, &CanSession::logMessage, &bench.pump, [&](const QString &m) {
+        if (m.contains(QStringLiteral("固件 CAN 计数"))) logs << m;
+    });
+    QVERIFY(bench.idle());
+    spin(700); // a clean baseline is silent
+    QVERIFY(logs.isEmpty());
+    bench.joint.telemetryExtra = " CANTEC=96 CANREC=3 CANBO=2 CANLOST=5";
+    QVERIFY(waitUntil([&] { return !logs.isEmpty(); }, 2000));
+    QVERIFY(logs.first().contains(QStringLiteral("TEC=96 REC=3 总线关闭=2 丢帧=5")));
+    spin(1200); // unchanged counters add no line
+    QCOMPARE(logs.size(), 1);
+    bench.joint.telemetryExtra = " CANTEC=96 CANREC=3 CANBO=3 CANLOST=5";
+    QVERIFY(waitUntil([&] { return logs.size() == 2; }, 2000));
+    QVERIFY(logs.last().contains(QStringLiteral("总线关闭=3")));
 }
 
 QTEST_GUILESS_MAIN(CanSessionTests)

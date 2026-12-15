@@ -997,6 +997,14 @@ static void test_objects_read(void)
     CHECK_EQ(RD(0x2011, 3, 4), 1500);
     CHECK_EQ(RD(0x2011, 4, 4), 1);
     CHECK_EQ(rd_error(0x2011, 5), AB_SUB);
+    R.fb.can_tec = 96; R.fb.can_rec = 7; R.fb.can_bo = 3; R.fb.can_lost = 12;
+    feed();
+    CHECK_EQ(RD(0x2012, 0, 1), 4);
+    CHECK_EQ(RD(0x2012, 1, 4), 96);
+    CHECK_EQ(RD(0x2012, 2, 4), 7);
+    CHECK_EQ(RD(0x2012, 3, 4), 3);
+    CHECK_EQ(RD(0x2012, 4, 4), 12);
+    CHECK_EQ(rd_error(0x2012, 5), AB_SUB);
     /* Removed objects. */
     CHECK_EQ(rd_error(0x2005, 0), AB_OBJECT);
     CHECK_EQ(rd_error(0x2022, 0), AB_OBJECT);
@@ -1843,6 +1851,36 @@ static void test_fault_reset(void)
 
 /* ---------------------------------------------------------------- PP */
 
+/* Soft Fault Reset of a lone FLT_COMM (firmware: no MCU reset). The action
+ * clears the fault flags at once, so the next feedback shows none and the
+ * drive is usable again without the 1 s reset window. */
+static void test_soft_fault_reset(void)
+{
+    rig_init();
+    nmt(1, N);
+    enable(JOINT_CAN_MODE_PV);
+    /* The control words stop: 0x2003 trips, the action latches FLT_COMM. */
+    advance(R.can.timeout_ms);
+    CHECK_EQ(count_action(JC_TIMEOUT), 1);
+    R.fb.faults = 1UL << 10;
+    motor_off();
+    CHECK_EQ(st(), FLT);
+    CHECK_EQ(RD(0x603F, 0, 2), 0x8130);
+    CHECK_EQ(cw(0x00), 0);
+    CHECK_EQ(cw(0x80), 0);
+    CHECK_EQ(count_action(JC_FAULT_RESET), 1);
+    CHECK_EQ(st(), SOD);
+    R.fb.faults = 0; /* motor_control_clear_comm_fault() ran inside the action */
+    feed();
+    clear_log();
+    advance(10);
+    /* No reset window: the next feedback released it, Shutdown works at once. */
+    CHECK_EQ(cw(0x06), 0);
+    CHECK_EQ(st(), RTSO);
+    CHECK_EQ(RD(0x603F, 0, 2), 0);
+    CHECK_EQ(RD(0x2009, 0, 4), 0);
+}
+
 static void test_profile_position(void)
 {
     rig_init();
@@ -2130,6 +2168,7 @@ void test_canopen(void)
     test_control_timeout();
     test_fault_codes();
     test_fault_reset();
+    test_soft_fault_reset();
     test_profile_position();
     test_profile_velocity();
     test_homing();

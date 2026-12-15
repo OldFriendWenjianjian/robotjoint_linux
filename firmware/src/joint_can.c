@@ -563,6 +563,13 @@ static uint32_t od_record(const joint_can_t *c, uint16_t index, uint8_t sub, uin
         if (!sub) { *size = 1; }
         return 0;
     }
+    case 0x2012: {
+        const uint32_t v[5] = {4U, f->can_tec, f->can_rec, f->can_bo, f->can_lost};
+        if (sub > 4U) { return AB_SUB; }
+        *value = v[sub];
+        if (!sub) { *size = 1; }
+        return 0;
+    }
     case 0x607D:
         if (sub > 2U) { return AB_SUB; }
         if (!sub) { *size = 1; *value = 2; }

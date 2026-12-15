@@ -45,14 +45,16 @@ Qt 6 Widgets / C++17 上位机。界面设计稿为 `forms/mainwindow.ui`，控�
 | 重物质量（kg）、重物距转轴（mm） | 摆臂控制器没运行时可改（TELEM `ARMBR` 不是 2），保存在本机设置（`arm/grams`、`arm/millimeters`） | 连接后摆臂控制器没运行、且与设备当前重物不同时自动发一次 `ARMLOAD g mm` |
 | 一键校准 | 先弹确认框“摆臂会自己转一整圈，确认周围没有障碍？”，确认后校准；校准失败（摆臂停在底部、桥臂开着，`ARMST=4`）后可直接再点 | 停机时 `ARMLOAD g mm` 再 `ARMCAL`；校准失败后只发 `ARMCAL` |
 | 目标角度（−360.000～360.000°）+ 移动 / 回车 | 移动到目标并刹车保持；要求 `ARMOK=1`（含没校准过、由别的重物推算的 `ARMN=0`） | 先补发改过的 `ARMLOAD`（控制器没运行时）/ `ARMCFG`（校准中除外），再 `ARM mdeg` |
-| 刹车 | 原地刹车保持（运动中按减速度刹停） | `ARMHOLD` |
-| 最高速度（°/s，10～360，默认 180，另受 RMAX ÷ GEAR 限制） | 校准中以外都可改（保持中也可以），点“移动”时生效 | `ARMCFG vmax acc dec cur`，acc / dec / cur 取 PARAMS 的 `ARMACC ARMDEC ARMCUR`，读不到用 1500 3000 6000；不发第 5 个参数，下降限速由固件取 min(60, vmax)（PARAMS `ARMVDN`） |
+| 摆动范围（两个角度，默认 −30° / 30°）+ 摆动 | 在两个角度间来回摆动（先到第一个），直到刹车、STOP、新的移动或校准；可用条件同“移动”；角度保存在本机设置（`arm/swingA`、`arm/swingB`） | 同“移动”先补发 `ARMLOAD` / `ARMCFG`，再 `ARMSWING a b`（mdeg）；摆动中 TELEM `ARMSW=1`、`ARMST=2` |
+| 刹车 | 原地刹车保持（移动或摆动中按减速度刹停） | `ARMHOLD` |
+| 最高速度（°/s，10～360，默认 180，另受 RMAX ÷ GEAR 限制） | 校准中以外都可改（保持、摆动中也可以），点“移动”/“摆动”时生效 | `ARMCFG vmax acc dec cur down dump`：acc / dec 取 PARAMS `ARMACC ARMDEC`（读不到用 1500 3000），cur 取 `ARMIMAX`（电机允许的最大电流，读不到用 10000），down = vmax，dump 取“泄放功率” |
+| 泄放功率（W，0～2000，默认 0） | 电源外接泄放负载能吸收的功率，0 = 没有；校准中以外都可改，保存在本机设置（`arm/dump`） | `ARMCFG` 第 6 个值；PARAMS 的 `ARMVMAX`、`ARMVDN`、`ARMDUMP`、`ARMCUR`（应等于 `ARMIMAX`）与之不符时先补发 `ARMCFG` |
 
-实时显示：校准状态（未校准 / 校准中进度 / 已校准 / 校准失败：参数不符、电流不足、转不动、已中止、数据不足）、当前角度、摆臂状态（关闭 / 校准中 / 移动中 / 刹车保持 / 刹车下放）、上次停位误差、到位用时、当前重物已学习次数。固件拒绝时（如 `ERR ARM NOT CALIBRATED`、`ERR ARM CURRENT`、`ERR CAN OWNS CONTROL`）在底部状态行显示原因，原文进通信记录。
+实时显示：校准状态（未校准 / 校准中进度 / 已校准 / 校准失败：参数不符、电流不足、转不动、已中止、数据不足）、当前角度、摆臂状态（关闭 / 校准中 / 移动中 / 摆动 / 刹车保持 / 刹车下放）、上次停位误差、到位用时、当前重物已学习次数。固件拒绝时（如 `ERR ARM NOT CALIBRATED`、`ERR ARM CURRENT`、`ERR CAN OWNS CONTROL`）在底部状态行显示原因，原文进通信记录。
 
 底部“电机失能 / STOP”照常可用。摆臂运行时 STOP 回 `OK STOP ARM BRAKE`：固件用电子阻尼刹车把摆臂慢慢放下，停稳后才关 PWM。期间 TELEM `ARMBR=1`、`ARMST=0`，摆臂状态和顶部电机状态显示“刹车下放”；此时可以再点“移动”或“刹车”接住摆臂，一键校准要等放下后。转不动、超速会锁故障并同样刹车下放。
 
-CAN 下摆臂命令全部经 0x2020 文本通道发送，不走 CiA 402。摆臂控制器运行期间（TELEM `ARMBR=2`，包括校准失败停在底部；旧固件按 `ARMST` 1～3），上位机每 200 ms 快速 SDO 读一次 0x2021，防止固件 1.5 s 看门狗停机；刹车下放不需要保活。此时 STOP 先经 0x2020 发文本 `STOP`（按下 STOP 时摆臂命令还没收到应答也一样），未确认则退回 NMT 停止。CAN 下摆臂实时数值随 TELEM 约 2 Hz 刷新。
+CAN 下摆臂命令全部经 0x2020 文本通道发送，不走 CiA 402。摆臂控制器运行期间（TELEM `ARMBR=2`，包括校准失败停在底部和持续数分钟的摆动 `ARMSW=1`；旧固件按 `ARMST` 1～3），上位机每 200 ms 快速 SDO 读一次 0x2021，防止固件 1.5 s 看门狗停机；刹车下放不需要保活。此时 STOP 先经 0x2020 发文本 `STOP`（按下 STOP 时摆臂命令还没收到应答也一样），未确认则退回 NMT 停止。CAN 下摆臂实时数值随 TELEM 约 2 Hz 刷新。
 
 ## CANable2
 

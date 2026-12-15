@@ -23,6 +23,7 @@ DeviceSession::DeviceSession(QObject *parent) : QObject(parent),m_serial(this),m
     FORWARD(m_can,CanSession,logMessage);
     FORWARD(m_can,CanSession,linkError);
     FORWARD(m_can,CanSession,countersChanged);
+    FORWARD(m_can,CanSession,reconnecting);
 #undef FORWARD
 }
 bool DeviceSession::openPort(const QString &port,qint32 baud,Transport transport,quint8 node)

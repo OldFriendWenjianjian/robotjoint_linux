@@ -43,6 +43,19 @@ static void test_host_commands(void)
     check_type("SPEED 12a", CMD_INVALID);
     check_type("SPEED 99999999999", CMD_INVALID);
     check_type("SPEED", CMD_INVALID);
+    c = parse("IFSPEED 100");
+    CHECK_EQ(c.type, CMD_IFSPEED); CHECK_EQ(c.speed_mrpm, 100000); CHECK(c.has_speed);
+    c = parse("ifspeed -250");
+    CHECK_EQ(c.type, CMD_IFSPEED); CHECK_EQ(c.speed_mrpm, -250000);
+    c = parse("IFSPEED 0");
+    CHECK_EQ(c.type, CMD_IFSPEED); CHECK_EQ(c.speed_mrpm, 0);
+    check_type("IFSPEED 9", CMD_INVALID);
+    check_type("IFSPEED", CMD_INVALID);
+    check_type("IFSPEED 1x", CMD_INVALID);
+    CHECK(joint_command_is_motion(CMD_IFSPEED));
+    CHECK(joint_command_is_local_motion(CMD_IFSPEED));
+    CHECK(!joint_command_is_arm_motion(CMD_IFSPEED));
+    CHECK(!joint_command_is_local_motion(CMD_SPEED));
 
     c = parse("POSITION -1000000000");
     CHECK_EQ(c.type, CMD_POSITION); CHECK_EQ(c.value, -1000000000);
@@ -88,13 +101,18 @@ static void test_host_commands(void)
     check_type("CURRENT 200 2000 1000 10000 20000 100", CMD_CURRENT_CONFIG);
     check_type("CURRENT 199 800 0 2000 5000 5000", CMD_INVALID);
     check_type("CURRENT 800 700 0 2000 5000 5000", CMD_INVALID);
-    check_type("CURRENT 800 2001 0 2000 5000 5000", CMD_INVALID);
+    check_type("CURRENT 4000 4000 0 2000 5000 5000", CMD_CURRENT_CONFIG);
+    check_type("CURRENT 40000 40000 0 2000 5000 5000", CMD_CURRENT_CONFIG); /* the motor check comes later */
+    check_type("CURRENT 800 40001 0 2000 5000 5000", CMD_INVALID);
     check_type("CURRENT 800 800 1001 2000 5000 5000", CMD_INVALID);
     check_type("CURRENT 800 800 0 499 5000 5000", CMD_INVALID);
     check_type("CURRENT 800 800 0 2000 5050 5000", CMD_INVALID);
     check_type("CURRENT 800 800 0 2000 20100 5000", CMD_INVALID);
     check_type("CURRENT 800 800 0 2000 5000 50", CMD_INVALID);
-    check_type("CURRENT RESET", CMD_CURRENT_CONFIG);
+    c = parse("CURRENT RESET"); /* the motor's default, filled in by the caller */
+    CHECK_EQ(c.type, CMD_CURRENT_CONFIG); CHECK(c.use_defaults);
+    c = parse("CURRENT 800 800 0 2000 5000 5000");
+    CHECK_EQ(c.type, CMD_CURRENT_CONFIG); CHECK(!c.use_defaults);
 
     c = parse("PVEL 2500");
     CHECK_EQ(c.type, CMD_POSITION_VELOCITY); CHECK_EQ(c.value, 2500);
@@ -196,7 +214,8 @@ static void test_can_text_filter(void)
     CHECK(same(joint_command_can_text_error(CMD_CAN_RESET), "ERR NOT SUPPORTED OVER CAN\r\n"));
     static const char *const allowed[] = {"INFO", "TELEM", "PARAMS", "PING", "HELP", "CPUFAULT",
                                           "STOP", "RESET", "MOTOR 2", "PVEL 100", "TUNE RESET",
-                                          "LIMIT OFF", "PARAMSAVE", "CALCLEAR", "ZEROPOS", "PERF 1"};
+                                          "LIMIT OFF", "PARAMSAVE", "CALCLEAR", "ZEROPOS", "PERF 1",
+                                          "IFSPEED 100", "IFSPEED 0"};
     for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); ++i) {
         joint_command_type_t type = parse(allowed[i]).type;
         CHECK(type != CMD_INVALID);

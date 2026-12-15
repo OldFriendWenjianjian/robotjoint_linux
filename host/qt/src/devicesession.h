@@ -30,6 +30,7 @@ signals:
     void logMessage(const QString &message);
     void linkError(const QString &message);
     void countersChanged(quint64 timeouts,quint64 badFrames);
+    void reconnecting(int attempt,int total);
 private:
     SerialSession m_serial;
     CanSession m_can;

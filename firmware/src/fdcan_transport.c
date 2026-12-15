@@ -3,6 +3,7 @@
  * 20 tq per bit, sample point 80%. STM32G4 has FIXED 212-word message RAM
  * slices, unlike the STM32H7 M_CAN layout. */
 #include "fdcan_transport.h"
+#include "fdcan_events.h"
 #include "stm32g473xx.h"
 #include "board_pins.h"
 #include <string.h>
@@ -13,13 +14,17 @@
 #define TX_WORD 158U
 #define ELEMENT_WORDS 18U
 #define TX_TIMEOUT_MS 20U
+_Static_assert(FDCAN_EV_RF0L == FDCAN_IR_RF0L && FDCAN_EV_MRAF == FDCAN_IR_MRAF &&
+               FDCAN_EV_BO == FDCAN_IR_BO && FDCAN_EV_WDI == FDCAN_IR_WDI, "FDCAN IR bits");
 /* Standard filter element: SFT = 1 dual ID, SFEC = 1 store in RX FIFO 0. */
 #define DUAL_ID(a, b) ((1UL << 30) | (1UL << 27) | ((uint32_t)(a) << 16) | (uint32_t)(b))
 
 static joint_can_frame_t queue[RX_QUEUE];
 static volatile unsigned head, tail;
 static volatile uint32_t errors;
-static uint32_t tx_time[3], now_ms, recovery_ms;
+static volatile fdcan_counters_t counters; /* since boot, kept across a CAN re-init */
+static uint32_t tx_time[3], now_ms, recovery_ms, bus_off_since;
+static bool restarted, bus_off_seen;
 static bool initialized;
 static volatile uint32_t *const ram = (volatile uint32_t *)SRAMCAN_BASE;
 
@@ -72,6 +77,7 @@ bool fdcan_transport_init(uint8_t node)
     head = tail = 0;
     errors = 0;
     recovery_ms = 0;
+    restarted = bus_off_seen = false;
     memset(tx_time, 0, sizeof(tx_time));
     GPIOA->MODER = (GPIOA->MODER & ~((3UL << 22) | (3UL << 24))) | (2UL << 22) | (2UL << 24);
     GPIOA->AFR[1] = (GPIOA->AFR[1] & ~((15UL << 12) | (15UL << 16))) | (9UL << 12) | (9UL << 16);
@@ -92,7 +98,10 @@ void FDCAN1_IT0_IRQHandler(void)
 {
     uint32_t pending = FDCAN1->IR;
     FDCAN1->IR = pending;
-    if (pending & (FDCAN_IR_RF0L | FDCAN_IR_BO | FDCAN_IR_MRAF | FDCAN_IR_WDI)) { errors |= pending; }
+    fdcan_counters_t local = {counters.bus_off, counters.rx_lost};
+    errors |= fdcan_events_account(pending, (FDCAN1->PSR & FDCAN_PSR_BO) != 0U, &local);
+    counters.bus_off = local.bus_off;
+    counters.rx_lost = local.rx_lost;
     /* Bound ISR work; ADC and encoder retain higher priority. */
     for (unsigned budget = 0; budget < 3U && (FDCAN1->RXF0S & FDCAN_RXF0S_F0FL_Msk); ++budget) {
         unsigned index = (FDCAN1->RXF0S & FDCAN_RXF0S_F0GI_Msk) >> FDCAN_RXF0S_F0GI_Pos;
@@ -101,7 +110,7 @@ void FDCAN1_IT0_IRQHandler(void)
         uint32_t a = p[0], b = p[1];
         unsigned next = (head + 1U) % RX_QUEUE;
         if (next == tail) {
-            errors |= FDCAN_IR_RF0L;
+            ++counters.rx_lost;
         } else {
             joint_can_frame_t *f = &queue[head];
             unsigned dlc = (b >> 16) & 15U;
@@ -160,12 +169,17 @@ void fdcan_transport_service(uint32_t now)
     /* A board powered before the adapter may enter bus-off. Recover only
      * the transport; the protocol's fault handling stays in can_service().
      * Never replay pending control transmissions. */
-    if ((FDCAN1->PSR & FDCAN_PSR_BO) &&
-        (FDCAN1->CCCR & FDCAN_CCCR_INIT) && (uint32_t)(now - recovery_ms) >= 250U) {
-        errors |= FDCAN_IR_BO;
-        FDCAN1->TXBCR = 7U;
-        recovery_ms = now;
-        FDCAN1->CCCR &= ~FDCAN_CCCR_INIT;
+    if (!(FDCAN1->PSR & FDCAN_PSR_BO) || !(FDCAN1->CCCR & FDCAN_CCCR_INIT)) {
+        bus_off_seen = false;
+    } else {
+        if (!bus_off_seen) { bus_off_seen = true; bus_off_since = now; }
+        if ((uint32_t)(now - bus_off_since) >= fdcan_bus_off_delay_ms(restarted, bus_off_since - recovery_ms)) {
+            FDCAN1->TXBCR = 7U;
+            recovery_ms = now;
+            restarted = true;
+            bus_off_seen = false;
+            FDCAN1->CCCR &= ~FDCAN_CCCR_INIT;
+        }
     }
     /* A frame nobody acknowledges for 20 ms is dropped; SDO clients retry. */
     uint32_t pending = FDCAN1->TXBRP;
@@ -192,4 +206,13 @@ uint32_t fdcan_transport_take_errors(void)
 uint32_t fdcan_transport_status(void)
 {
     return initialized ? FDCAN1->PSR : 0xFFFFFFFFUL;
+}
+
+void fdcan_transport_counters(uint32_t *tec, uint32_t *rec, uint32_t *bus_off, uint32_t *rx_lost)
+{
+    uint32_t ecr = initialized ? FDCAN1->ECR : 0U;
+    *tec = (ecr & FDCAN_ECR_TEC_Msk) >> FDCAN_ECR_TEC_Pos;
+    *rec = (ecr & FDCAN_ECR_REC_Msk) >> FDCAN_ECR_REC_Pos;
+    *bus_off = counters.bus_off;
+    *rx_lost = counters.rx_lost;
 }

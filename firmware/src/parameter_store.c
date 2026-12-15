@@ -11,10 +11,12 @@ _Static_assert(offsetof(parameter_record_t, commit) % 8U == 0U, "Commit doublewo
 
 bool parameter_data_valid(const parameter_data_t *d)
 {
-    if (!d || d->motor<1U || d->motor>4U || d->flags>7U || d->reserved0 || d->reserved1 ||
+    if (!d || d->motor<1U || d->motor>4U || d->flags>15U || d->reserved0 || d->reserved1 ||
         !motor_position_hold_config_valid(&d->hold) ||
         !motor_loop_config_valid(&d->loops) ||
-        !motor_current_config_valid(&d->current)) { return false; }
+        !motor_current_config_fits(&d->current, motor_type_current_max_ma((motor_type_t)d->motor))) {
+        return false;
+    }
     bool performance=(d->flags&PARAMETER_FLAG_PERFORMANCE)!=0U;
     uint16_t max_speed=motor_type_speed_limit_rpm((motor_type_t)d->motor,performance);
     uint16_t max_voltage=motor_type_voltage_limit_permille((motor_type_t)d->motor,performance);

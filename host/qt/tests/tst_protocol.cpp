@@ -155,6 +155,7 @@ private slots:
     void armTelemetryIsOptional();
     void armParametersAreOptional();
     void armMotionIsLocalAndStoppedOnClose();
+    void armSwingIsLocalAndStoppedOnClose();
 };
 
 void ProtocolTests::crcKnownVector()
@@ -372,7 +373,7 @@ void ProtocolTests::parametersRequireCompleteValidValues()
         {QStringLiteral("SWIN"), QStringLiteral("30")},
         {QStringLiteral("ICC"), QStringLiteral("199")},
         {QStringLiteral("ICC"), QStringLiteral("1300")},
-        {QStringLiteral("ICP"), QStringLiteral("2001")},
+        {QStringLiteral("ICP"), QStringLiteral("40001")},
         {QStringLiteral("IPT"), QStringLiteral("1001")},
         {QStringLiteral("IRT"), QStringLiteral("499")},
         {QStringLiteral("IRATE"), QStringLiteral("150")},
@@ -858,7 +859,13 @@ void ProtocolTests::armCommandsStayInRange()
     QCOMPARE(armMoveCommand(360000), QByteArray("ARM 360000"));
     QVERIFY(armMoveCommand(360001).isEmpty());
     QVERIFY(armMoveCommand(-360001).isEmpty());
-    // Firmware arm_config_valid(): vmax 10..360, acc/dec 100..20000, cur 1000..12000.
+    // ARMSWING a b: back and forth between two targets in the ARM range.
+    QCOMPARE(armSwingCommand(-30000, 30000), QByteArray("ARMSWING -30000 30000"));
+    QCOMPARE(armSwingCommand(360000, -360000), QByteArray("ARMSWING 360000 -360000"));
+    QCOMPARE(armSwingCommand(0, 45500), QByteArray("ARMSWING 0 45500"));
+    for (const auto &swing : {qMakePair(360001, 0), qMakePair(-360001, 0), qMakePair(0, 360001), qMakePair(0, -360001)})
+        QVERIFY(armSwingCommand(swing.first, swing.second).isEmpty());
+    // Firmware arm_config_valid(): vmax 10..360, acc/dec 100..20000, cur 1000..40000, down 10..vmax, dump 0..2000.
     QCOMPARE(armConfigCommand(180, 1500, 3000, 6000), QByteArray("ARMCFG 180 1500 3000 6000"));
     QCOMPARE(armConfigCommand(10, 100, 100, 1000), QByteArray("ARMCFG 10 100 100 1000"));
     QCOMPARE(armConfigCommand(360, 20000, 20000, 12000), QByteArray("ARMCFG 360 20000 20000 12000"));
@@ -872,8 +879,20 @@ void ProtocolTests::armCommandsStayInRange()
     QVERIFY(armConfigCommand(180, 1500, 99, 6000).isEmpty());
     QVERIFY(armConfigCommand(180, 1500, 20001, 6000).isEmpty());
     QVERIFY(armConfigCommand(180, 1500, 3000, 999).isEmpty());
-    QVERIFY(armConfigCommand(180, 1500, 3000, 12001).isEmpty());
-    for (const auto &command : {armLoadCommand(20000, 1000), armMoveCommand(-360000), armConfigCommand(360, 20000, 20000, 12000)})
+    QCOMPARE(armConfigCommand(180, 1500, 3000, 17000), QByteArray("ARMCFG 180 1500 3000 17000"));
+    QCOMPARE(armConfigCommand(180, 1500, 3000, 25000), QByteArray("ARMCFG 180 1500 3000 25000"));
+    QCOMPARE(armConfigCommand(180, 1500, 3000, 40000), QByteArray("ARMCFG 180 1500 3000 40000"));
+    QVERIFY(armConfigCommand(180, 1500, 3000, 40001).isEmpty());
+    // Six values: down = vmax, the dump load power in W (0: none).
+    QCOMPARE(armConfigCommand(180, 1500, 3000, 17000, 180, 0), QByteArray("ARMCFG 180 1500 3000 17000 180 0"));
+    QCOMPARE(armConfigCommand(90, 1200, 2400, 10000, 90, 2000), QByteArray("ARMCFG 90 1200 2400 10000 90 2000"));
+    QCOMPARE(armConfigCommand(180, 1500, 3000, 10000, 60, 150), QByteArray("ARMCFG 180 1500 3000 10000 60 150"));
+    QVERIFY(armConfigCommand(180, 1500, 3000, 10000, 180, 2001).isEmpty());
+    QVERIFY(armConfigCommand(180, 1500, 3000, 10000, 0, 100).isEmpty()); // the dump power needs the descent limit
+    QVERIFY(armConfigCommand(180, 1500, 3000, 40001, 180, 0).isEmpty());
+    QVERIFY(armConfigCommand(180, 1500, 3000, 10000, 181, 0).isEmpty());
+    for (const auto &command : {armLoadCommand(20000, 1000), armMoveCommand(-360000), armSwingCommand(-360000, -360000),
+                                armConfigCommand(360, 20000, 20000, 17000, 360, 2000)})
         QVERIFY(command.size() <= MaxCommand);
     QCOMPARE(armFailureText(0), QString());
     QCOMPARE(armFailureText(1), QStringLiteral("参数不符"));
@@ -914,6 +933,29 @@ void ProtocolTests::armTelemetryIsOptional()
     QCOMPARE(arm.moves, qint64(17));
     QCOMPARE(arm.failure, 0);
     QCOMPARE(arm.bridge, -1); // ARMBR is optional
+    QVERIFY(!arm.swinging);   // so is ARMSW
+
+    // ARMSW 1: ARMSWING goes back and forth (ARMST stays 2); the controller runs, CAN keeps it alive.
+    for (const auto &value : {QStringLiteral("0"), QStringLiteral("1")}) {
+        auto swinging = fields;
+        swinging[QStringLiteral("ARMBR")] = QStringLiteral("2");
+        swinging[QStringLiteral("ARMSW")] = value;
+        QVERIFY(armTelemetry(swinging, &arm));
+        QCOMPARE(arm.swinging, value == QStringLiteral("1"));
+        QCOMPARE(arm.state, int(Arm::Moving));
+        QVERIFY(armActive(swinging));
+    }
+    for (const auto &value : {QStringLiteral("2"), QStringLiteral("-1"), QStringLiteral("x")}) {
+        auto invalid = fields;
+        invalid[QStringLiteral("ARMSW")] = value;
+        QVERIFY2(!armTelemetry(invalid), qPrintable(value));
+    }
+    auto swingOnly = fields;
+    swingOnly[QStringLiteral("ARMST")] = QStringLiteral("0");
+    swingOnly[QStringLiteral("ARMBR")] = QStringLiteral("0");
+    QVERIFY(!armActive(swingOnly));
+    swingOnly[QStringLiteral("ARMSW")] = QStringLiteral("1");
+    QVERIFY(armActive(swingOnly));
 
     // ARMBR: 2 the controller runs (also a failed calibration waiting at the bottom), 1 damping brake.
     for (const auto &sample : {qMakePair(QStringLiteral("2"), QStringLiteral("2")), qMakePair(QStringLiteral("4"), QStringLiteral("2")),
@@ -932,19 +974,45 @@ void ProtocolTests::armTelemetryIsOptional()
         QVERIFY2(!armTelemetry(invalid), qPrintable(value));
     }
 
-    for (int state = 0; state <= 4; ++state) {
+    for (int state = 0; state <= 5; ++state) {
         auto sample = fields;
         sample[QStringLiteral("ARMST")] = QString::number(state);
         QVERIFY(armTelemetry(sample));
-        QCOMPARE(armActive(sample), state >= 1 && state <= 3);
+        QCOMPARE(armActive(sample), (state >= 1 && state <= 3) || state == 5);
     }
+    // ARMBL (gear backlash): optional; -1 = no result.
+    QCOMPARE(arm.backlash, qint64(-1));
+    auto measured = fields;
+    measured[QStringLiteral("ARMBL")] = QStringLiteral("3012");
+    measured[QStringLiteral("ARMBLSP")] = QStringLiteral("25");
+    measured[QStringLiteral("ARMBLN")] = QStringLiteral("6");
+    measured[QStringLiteral("ARMBLF")] = QStringLiteral("0");
+    QVERIFY(armTelemetry(measured, &arm));
+    QCOMPARE(arm.backlash, qint64(3012));
+    QCOMPARE(arm.backlashSpread, qint64(25));
+    QCOMPARE(arm.backlashStrokes, 6);
+    QCOMPARE(arm.backlashFailure, 0);
+    for (const auto &replacement : {qMakePair(QStringLiteral("ARMBL"), QStringLiteral("-2")),
+                                   qMakePair(QStringLiteral("ARMBLSP"), QStringLiteral("x")),
+                                   qMakePair(QStringLiteral("ARMBLN"), QStringLiteral("256")),
+                                   qMakePair(QStringLiteral("ARMBLF"), QStringLiteral("-1"))}) {
+        auto invalid = measured;
+        invalid[replacement.first] = replacement.second;
+        QVERIFY2(!armTelemetry(invalid), qPrintable(replacement.first + '=' + replacement.second));
+    }
+    auto partial = measured;
+    partial.remove(QStringLiteral("ARMBLF"));
+    QVERIFY(!armTelemetry(partial));
+    QCOMPARE(armBacklashFailureText(1), QStringLiteral("没碰到齿面"));
+    QCOMPARE(armBacklashFailureText(3), QStringLiteral("已中止"));
+    QVERIFY(armBacklashFailureText(0).isEmpty() && armBacklashFailureText(4).isEmpty());
     for (const auto &key : QByteArray("ARMST ARMCALP ARMOK ARMANG ARMTGT ARMVEL ARMERR ARMSETMS ARMN ARMFAIL").split(' ')) {
         auto missing = fields;
         missing.remove(QString::fromLatin1(key));
         QVERIFY2(!armTelemetry(missing), key.constData());
         QVERIFY2(validTelemetry(missing), key.constData());
     }
-    for (const auto &replacement : {qMakePair(QStringLiteral("ARMST"), QStringLiteral("5")),
+    for (const auto &replacement : {qMakePair(QStringLiteral("ARMST"), QStringLiteral("6")),
                                    qMakePair(QStringLiteral("ARMST"), QStringLiteral("-1")),
                                    qMakePair(QStringLiteral("ARMCALP"), QStringLiteral("101")),
                                    qMakePair(QStringLiteral("ARMOK"), QStringLiteral("2")),
@@ -964,7 +1032,7 @@ void ProtocolTests::armParametersAreOptional()
     QVERIFY(JointProtocol::validParameters(old));
     const auto withArm = JointProtocol::parseFields(kParameters +
         " ARMLOADG=1250 ARMLOADMM=300 ARMG=2100 ARMGC=-35 ARMDOWN=-1234 ARMFP=120 ARMFN=110 ARMB=2 "
-        "ARMJ=4500 ARMKT=5100 ARMVMAX=180 ARMACC=1500 ARMDEC=3000 ARMCUR=6000 ARMVDN=60");
+        "ARMJ=4500 ARMKT=5100 ARMVMAX=180 ARMACC=1500 ARMDEC=3000 ARMCUR=6000 ARMVDN=60 ARMIMAX=17000 ARMDUMP=200");
     QVERIFY(JointProtocol::validParameters(withArm));
     auto partial = withArm;
     partial.remove(QStringLiteral("ARMKT"));
@@ -1008,6 +1076,36 @@ void ProtocolTests::armMotionIsLocalAndStoppedOnClose()
     QVERIFY(!session.busy());
 
     // Arm motion started by this session is stopped when it closes, like any local motion.
+    const auto before = device.writes.size();
+    session.disconnectPort();
+    QCOMPARE(device.writes.size(), before + 1);
+    QCOMPARE(requestAt(device, before).payload, QByteArray("STOP"));
+}
+
+void ProtocolTests::armSwingIsLocalAndStoppedOnClose()
+{
+    FakeDuplex device;
+    SerialSession session;
+    QVERIFY(handshake(session, device));
+    QSignalSpy finished(&session, &SerialSession::commandFinished);
+    // "OK ARM ..." must not acknowledge ARMSWING.
+    QVERIFY(session.requestCommand("ARMSWING -30000 30000"));
+    const auto index = device.writes.size() - 1;
+    QCOMPARE(requestAt(device, index).payload, QByteArray("ARMSWING -30000 30000"));
+    device.enqueue(JointProtocol::encode(1, 2, requestAt(device, index).sequence, "OK ARM TARGET=-30000\r\nOK ARMSWING A=-30000 B=30000"));
+    QCOMPARE(finished.count(), 1);
+    QVERIFY(finished.last().at(1).toBool());
+    QCOMPARE(finished.last().at(2).toString(), QStringLiteral("OK ARMSWING A=-30000 B=30000"));
+    QVERIFY(waitForWrites(device, index + 2));
+    auto swinging = kTelemetry;
+    swinging.replace("ST=WAIT", "ST=RUN").replace("MODE=OFF", "MODE=ARM").replace("EN=0", "EN=1").replace("MOE=0", "MOE=1");
+    swinging += " ARMST=2 ARMCALP=100 ARMOK=1 ARMANG=1000 ARMTGT=-30000 ARMVEL=-180000 ARMERR=0 ARMSETMS=0 ARMN=0 ARMFAIL=0 ARMBR=2 ARMSW=1";
+    replyTo(device, index + 1, swinging);
+    QVERIFY(waitForWrites(device, index + 3));
+    replyTo(device, index + 2, kParameters);
+    QVERIFY(!session.busy());
+
+    // A swing started by this session is stopped when it closes, like any local motion.
     const auto before = device.writes.size();
     session.disconnectPort();
     QCOMPARE(device.writes.size(), before + 1);

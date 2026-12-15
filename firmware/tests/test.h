@@ -30,5 +30,6 @@ void test_command(void);
 void test_storage(void);
 void test_motor_model(void);
 void test_arm(void);
+void test_fdcan(void);
 
 #endif

@@ -7,7 +7,6 @@
 #define TWO_PI_F        6.28318531f
 #define DEG             (PI_F / 180.0f)
 #define ARM_ID_MAX      8.0f    /* A, d-axis current that burns regen energy */
-#define ARM_I_TOTAL_MAX 10.0f   /* A, |Id, Iq| vector, below the 15 A soft trip */
 #define ARM_WN_MOVE     20.0f   /* rad/s */
 #define ARM_WN_HOLD     30.0f
 #define ARM_ZETA        0.9f
@@ -17,6 +16,12 @@
 #define ARM_KD_COUNT_A  0.07f   /* A per encoder count of the 2 ms speed window, any gear */
 #endif
 #define ARM_SLOW_WC     50.0f   /* rad/s: corner of the slow speed (the rest of Kd) */
+/* Low gear, the rotor alone (in the gear backlash): the most Kp, Kd and the
+ * raw-speed part of Kd may give it, as gain * KT / J_rotor. The UE9017 100-6
+ * values (ARM_KP_MAX, ARM_KD_MAX, the count limit), quiet on the bench. */
+#define ARM_ROTOR_KP_W  167.0f  /* rad/s: sqrt(Kp KT / J_rotor) */
+#define ARM_ROTOR_KD_BW 2220.0f /* rad/s: Kd KT / J_rotor */
+#define ARM_ROTOR_BW    410.0f  /* rad/s: Kd_raw KT / J_rotor */
 #define ARM_PRELOAD_LO  1.0f    /* A of load on the gear: below, no slow damping */
 #define ARM_PRELOAD_HI  2.0f    /* A: full slow damping */
 #define ARM_QUIET_WC    100.0f  /* rad/s: holding still, the corrections are low-passed here */
@@ -63,14 +68,55 @@
 #define ARM_SAVE_MOVES          10U
 #define ARM_REGEN_BUS_MARGIN    0.3f   /* V above the idle bus before more d-axis burn */
 #define ARM_REGEN_CRUISE        0.7f   /* descent speed share of the burn limit */
+#define ARM_DUMP_DOUBT_V        2.0f   /* V above the idle bus: the dump load does not take what it is handed */
+#define ARM_DUMP_DOUBT_STEPS    3U     /* 1.5 ms */
+#define ARM_DUMP_FLAT_V         1.0f   /* V above the idle bus: still flat */
+#define ARM_DUMP_SEEN_W         5.0f   /* W of regen handed to it, at least, */
+#define ARM_DUMP_SEEN_S         0.1f   /* for this long with the bus flat: it is there */
 #define ARM_ID_FALL             2.0f   /* A/s: the bus loop's Id fades this fast moving, */
 #define ARM_ID_FALL_QUIET       40.0f  /* and this fast once the arm is still */
 #define ARM_DEC_DOWN_MIN        (50.0f * DEG)
+/* Backlash measurement (ARMBL) */
+#define ARM_BL_SPEED      (1.0f * DEG)  /* rad/s at the output, each stroke */
+#define ARM_BL_SETTLE     2000U         /* steps (1 s) at rest before the first stroke */
+#define ARM_BL_DECIM      40U           /* steps per 20 ms mean (when to turn) */
+#define ARM_BL_DX         (0.025f * DEG) /* stored samples: one per this much rotor travel */
+#define ARM_BL_KP_GAIN    0.5f          /* of the hold Kp (the hold Kd in full) */
+#define ARM_BL_SPAN       (25.0f * DEG) /* a stroke this long found no tooth flank */
+#define ARM_BL_MID        (0.3f * DEG)  /* the friction: the current within this of the bottom */
+#define ARM_BL_TURN_RUN   (0.25f * DEG) /* turn after this much travel over the turning current (not a knock) */
+#define ARM_BL_NEAR       (2.0f * DEG)  /* farther from the bottom: go there first */
+#define ARM_BL_G_MIN      2.0f          /* A of gravity amplitude, at least */
+#define ARM_BL_LIFT_DEG   2.5f          /* each stroke lifts the load about this far past the flank */
+#define ARM_BL_LIFT_MIN   0.3f          /* A */
+#define ARM_BL_LIFT_MAX   1.0f          /* A */
+#define ARM_BL_WARMUP     2U            /* strokes before the first pair: seek, then a first full one */
+#define ARM_BL_FREE_GUESS 0.4f          /* A: the rotor's own friction, until measured */
+#define ARM_BL_OUTER      0.5f          /* of each side's largest mean: the line starts there */
+#define ARM_BL_EDGE       (0.4f * DEG)  /* left out next to each turn (the rotor sticks there a while) */
+#define ARM_BL_THR_DEG    0.6f          /* a mean over G sin(this) is on a flank, */
+#define ARM_BL_THR_MIN    0.08f         /* A, within these */
+#define ARM_BL_THR_MAX    0.3f
+#define ARM_BL_OVERLAP    (0.5f * DEG)  /* a pair shares at least this much */
+#define ARM_BL_FIT_MIN    10.0f         /* points on each flank line */
+#define ARM_BL_SLOPE_LO   0.6f          /* the line's slope is the load's, G: within these */
+#define ARM_BL_SLOPE_HI   1.6f
+#define ARM_BL_WORK       4U            /* analysis samples per step (48 overran the 50 us ISR on the bench) */
+#define ARM_BL_MIN_VALID  4U            /* clean pairs for a result */
+#define ARM_BL_FAST       (30.0f * DEG) /* rad/s: faster is a runaway */
 
 /* ------------------------------------------------------------ math */
 
 static float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 static float signf(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
+
+/* The bottom nearest phi (a whole turn, within the move limit): a
+ * backlash measurement never swings the load round to 0 first. */
+static float nearest_bottom(float phi)
+{
+    float limit = (float)(ARM_TARGET_LIMIT_MDEG / 360000L);
+    return clampf(roundf(phi / TWO_PI_F), -limit, limit) * TWO_PI_F;
+}
 
 static float wrap_pi(float x)
 {
@@ -116,6 +162,41 @@ static float load_inertia(const arm_t *a, int32_t grams, int32_t millimeters)
 
 static float datasheet_kt(const arm_t *a) { return a->motor.kt_motor * (float)a->motor.gear; }
 
+/* A: the |Id, Iq| ceiling: ARMCFG's, at most the motor's (arm_motor_t.i_max;
+ * motor_control's soft trip sits 5 A above it). */
+static float i_limit(const arm_t *a, const arm_config_t *c)
+{
+    float i = (float)c->cur / 1000.0f;
+    return a->motor.i_max > 0.0f && i > a->motor.i_max ? a->motor.i_max : i;
+}
+
+/* The dump load (ARMCFG dump, a resistor or bulb on the supply). It is
+ * handed regen at once (the windings burn less), but the speed limits count
+ * on it only once the bus has stayed flat while it took some: until then the
+ * arm moves as if there were none. Counted on blindly, a load that is not
+ * there (unplugged, smaller) let a descent from the top gain more speed than
+ * the windings alone could ever take back: the bus rose only when the
+ * braking began, too late, and the arm ran away. Seen again each start of
+ * arm control and for each new value. A bus that rises while it is handed
+ * regen: not there, handed nothing more (until then). */
+static float dump_hand_w(const arm_t *a) { return a->dump_doubt ? 0.0f : (float)a->live.dump; }
+static float dump_plan_w(const arm_t *a) { return a->dump_ok_plan ? (float)a->live.dump : 0.0f; }
+static void dump_reset(arm_t *a)
+{
+    a->dump_ok = a->dump_ok_plan = a->dump_doubt = false;
+    a->bus_high_steps = 0U;
+    a->dump_seen = 0.0f;
+}
+/* live = config (a move starts); a new dump value is seen anew. */
+static void take_config(arm_t *a)
+{
+    if (a->config.dump != a->live.dump) { dump_reset(a); }
+    a->live = a->config;
+}
+
+float joint_arm_current_limit(const arm_t *a) { return i_limit(a, &a->live); }
+void joint_arm_set_current_max(arm_t *a, float amps) { if (!a->running) { a->motor.i_max = amps; } }
+
 static float set_kt(const arm_set_t *s)
 {
     float g = sqrtf(s->base.gs * s->base.gs + s->base.gc * s->base.gc);
@@ -132,7 +213,7 @@ static float gravity_amplitude(const arm_model_t *m)
  * that count below 70 mA, or the motor rattles in the gear backlash (inside
  * it the rotor alone is ~70x lighter than the arm, and a high Kd on it
  * oscillates against the speed window's delay): 12 A/(rad/s) at 36:1, about
- * 2.2 at 6:1. The rest of Kd acts on the speed low-passed at 50 rad/s: full
+ * 2.2 at 6:1 (less on a light rotor, kd_limit). The rest of Kd acts on the speed low-passed at 50 rad/s: full
  * damping of the arm's own swing (~17 rad/s), but a spring at the rotor's
  * own frequency. That is fine while the gear is pressed to one side (the
  * rotor moves with the arm), but inside the backlash the rotor alone rings
@@ -145,10 +226,44 @@ static float count_omega(const arm_t *a)
     return TWO_PI_F / (16384.0f * gear * 0.002f);
 }
 
+/* A of the rotor alone per output rad/s^2 (J_rotor / KT); 0: unknown. */
+static float rotor_ja(const arm_t *a)
+{
+    float kt = datasheet_kt(a), gear = (float)a->motor.gear;
+    return kt > 0.0f ? a->motor.rotor_j * gear * gear / kt : 0.0f;
+}
+
+/* Low gear: hanging at the bottom the gear carries no load, and the rotor
+ * moves alone in the backlash, on Kp and Kd alone. With ~1.5 ms of loop
+ * delay it must get no more than the UE9017 100-6 rotor does (ARM_ROTOR_*).
+ * The UE6815 86-6 rotor is 3.3x lighter per A. With the 100-6 gains it
+ * rang at 85-110 Hz, +-10 A, through the whole calibration; with only the
+ * raw damping cut, at 50 Hz, +-10 A, until the overspeed trip, the rotor
+ * swinging +-5 deg at the output in ~10 deg of free play while the arm
+ * stayed (bench, J-Link; both reproduced in test_light_rotor_soft_gear).
+ * So its gains are 3.3x lower: Kp 46 A/rad, Kd 3.6 and 0.67 A/(rad/s) on
+ * the raw speed. The 100-6 is unchanged. A high gear (36:1) is exempt on
+ * purpose: its raw Kd stays 12 (the rule would give the 86-36 4), quiet on
+ * the bench with heavy loads. */
+static float kp_max(const arm_t *a)
+{
+    float k = rotor_ja(a) * ARM_ROTOR_KP_W * ARM_ROTOR_KP_W;
+    return k > 0.0f && k < ARM_KP_MAX ? (k > ARM_KP_MIN ? k : ARM_KP_MIN) : ARM_KP_MAX;
+}
+
+static float kd_max(const arm_t *a)
+{
+    float k = rotor_ja(a) * ARM_ROTOR_KD_BW;
+    return k > 0.0f && k < ARM_KD_MAX ? (k > ARM_KD_MIN ? k : ARM_KD_MIN) : ARM_KD_MAX;
+}
+
 static float kd_limit(const arm_t *a)
 {
     float k = ARM_KD_COUNT_A / count_omega(a);
-    return k < ARM_KD_MAX ? k : ARM_KD_MAX;
+    if (k >= ARM_KD_MAX) { return ARM_KD_MAX; }
+    float r = rotor_ja(a) * ARM_ROTOR_BW, top = kd_max(a);
+    if (r > 0.0f && r < k) { k = r; }
+    return k < top ? k : top;
 }
 
 /* "Still" must ride out a single-count flicker: 1.83 deg/s at 6:1. */
@@ -162,8 +277,8 @@ static void gains(const arm_t *a, bool hold, float *kp, float *kd)
 {
     float wn = hold ? ARM_WN_HOLD : ARM_WN_MOVE;
     float j = a->model.j > 1e-4f ? a->model.j : 1e-4f;
-    *kp = clampf(j * wn * wn, ARM_KP_MIN, ARM_KP_MAX);
-    *kd = clampf(j * 2.0f * ARM_ZETA * wn, ARM_KD_MIN, ARM_KD_MAX);
+    *kp = clampf(j * wn * wn, ARM_KP_MIN, kp_max(a));
+    *kd = clampf(j * 2.0f * ARM_ZETA * wn, ARM_KD_MIN, kd_max(a));
 }
 
 static void slow_speed(arm_t *a)
@@ -277,6 +392,7 @@ void joint_arm_init(arm_t *a)
     memset(a, 0, sizeof(*a));
     a->config = a->live = (arm_config_t)ARM_CONFIG_DEFAULT;
     a->active = -1;
+    a->bl.result_mdeg = a->bl.spread_mdeg = -1;
 }
 
 void joint_arm_set_motor(arm_t *a, const arm_motor_t *motor)
@@ -308,7 +424,7 @@ bool joint_arm_set_config(arm_t *a, const arm_config_t *config)
 {
     if (!arm_config_valid(config) || (a->running && a->state == ARM_CALIBRATING)) { return false; }
     a->config = *config;
-    if (!a->running) { a->live = *config; } /* else from the next move on */
+    if (!a->running) { take_config(a); } /* else from the next move on */
     a->save_pending = true;
     return true;
 }
@@ -351,6 +467,7 @@ void joint_arm_report(const arm_t *a, arm_report_t *r)
     r->down_counts = a->down_counts;
     r->zero_valid = a->zero_valid;
     r->config = a->config;
+    r->i_max = a->motor.i_max > 0.0f ? a->motor.i_max : (float)ARM_CUR_LIMIT_MA / 1000.0f;
 }
 
 float joint_arm_kt(const arm_t *a)
@@ -383,6 +500,14 @@ static float worst_gravity(const arm_model_t *m, float from, float to)
     return g * (s1 > s2 ? s1 : s2);
 }
 
+/* A move from..to leaves room for 200 deg/s^2 at the worst angle. */
+static bool move_fits(const arm_t *a, float from, float to)
+{
+    float available = 0.85f * i_limit(a, &a->config) - worst_gravity(&a->model, from, to) -
+        (a->model.fp > a->model.fn ? a->model.fp : a->model.fn);
+    return available > 0.0f && available / (a->model.j > 1e-4f ? a->model.j : 1e-4f) >= 200.0f * DEG;
+}
+
 int joint_arm_request(arm_t *a, arm_request_t request, int32_t target_mdeg)
 {
     if (!a->motor.gear) { return ARM_ERR_NOT_CAL; }
@@ -393,25 +518,44 @@ int joint_arm_request(arm_t *a, arm_request_t request, int32_t target_mdeg)
          * must fit the current limit, or the arm stalls under the load. */
         float g = a->model_ready ? gravity_amplitude(&a->model) :
             ARM_GRAVITY * load_moment(a->load_g, a->load_mm) / (datasheet_kt(a) * ARM_KT_EFFICIENCY);
-        if (g + ARM_CAL_FRICTION_MARGIN > 0.85f * (float)a->config.cur / 1000.0f) { return ARM_ERR_CURRENT; }
+        if (g + ARM_CAL_FRICTION_MARGIN > 0.85f * i_limit(a, &a->config)) { return ARM_ERR_CURRENT; }
+        a->cal_from_rest = !a->running && !a->braking;
         a->request = request;
         return ARM_OK;
     }
+    if (request == ARM_REQ_SWING) { return ARM_ERR_RANGE; } /* joint_arm_swing */
     if (!arm_ok(a)) { return ARM_ERR_NOT_CAL; }
+    if (request == ARM_REQ_BACKLASH) {
+        /* Past the flank the load must take a clear current to lift. */
+        if (gravity_amplitude(&a->model) < ARM_BL_G_MIN) { return ARM_ERR_LOAD; }
+        float from = a->running ? a->p_ref : a->phi;
+        if (!move_fits(a, from, nearest_bottom(from))) { return ARM_ERR_CURRENT; }
+    }
     if (request == ARM_REQ_MOVE) {
         if (target_mdeg < -ARM_TARGET_LIMIT_MDEG || target_mdeg > ARM_TARGET_LIMIT_MDEG) {
             return ARM_ERR_RANGE;
         }
         float target = (float)target_mdeg * (PI_F / 180000.0f);
-        float from = a->running ? a->p_ref : a->phi;
-        float available = 0.85f * (float)a->config.cur / 1000.0f -
-            worst_gravity(&a->model, from, target) -
-            (a->model.fp > a->model.fn ? a->model.fp : a->model.fn);
-        if (available <= 0.0f || available / (a->model.j > 1e-4f ? a->model.j : 1e-4f) <
-            200.0f * DEG) { return ARM_ERR_CURRENT; }
+        if (!move_fits(a, a->running ? a->p_ref : a->phi, target)) { return ARM_ERR_CURRENT; }
         a->request_target = target;
     }
     a->request = request;
+    return ARM_OK;
+}
+
+int joint_arm_swing(arm_t *a, int32_t a_mdeg, int32_t b_mdeg)
+{
+    if (!a->motor.gear) { return ARM_ERR_NOT_CAL; }
+    if (a->stop_wanted || (a->running && a->state == ARM_CALIBRATING)) { return ARM_ERR_BUSY; }
+    if (!arm_ok(a)) { return ARM_ERR_NOT_CAL; }
+    if (a_mdeg < -ARM_TARGET_LIMIT_MDEG || a_mdeg > ARM_TARGET_LIMIT_MDEG ||
+        b_mdeg < -ARM_TARGET_LIMIT_MDEG || b_mdeg > ARM_TARGET_LIMIT_MDEG ||
+        (a_mdeg > b_mdeg ? a_mdeg - b_mdeg : b_mdeg - a_mdeg) < 1000) { return ARM_ERR_RANGE; }
+    float ta = (float)a_mdeg * (PI_F / 180000.0f), tb = (float)b_mdeg * (PI_F / 180000.0f);
+    if (!move_fits(a, a->running ? a->p_ref : a->phi, ta) || !move_fits(a, ta, tb)) { return ARM_ERR_CURRENT; }
+    a->request_target = ta;
+    a->request_target_b = tb;
+    a->request = ARM_REQ_SWING;
     return ARM_OK;
 }
 
@@ -438,11 +582,20 @@ static void start_move(arm_t *a, float target)
 
 static void begin_calibration(arm_t *a, const arm_input_t *in)
 {
-    if (!a->zero_valid) {
-        /* The arm hangs at rest when the bridge starts: take that as down. */
+    /* The arm hangs at rest when the bridge starts: take that as down. A
+     * stored zero is not trusted then: after a repair or a remount (the
+     * rotor turned with the gear apart, the arm went back on another way)
+     * it can be anywhere, and the sweep's gravity feed-forward pulled the
+     * wrong way (2026-12-14, UE9017 100-36 with 15 lb: 174 deg off, a stall
+     * at 14.5 A). The fit finds the true bottom from the sweep either way.
+     * Started with the bridge on (the arm holding, or SPEED / POSITION
+     * running; motor_control_arm_request clears the flag) the arm may stand
+     * anywhere: the stored zero stays. */
+    if (!a->zero_valid || a->cal_from_rest) {
         a->down_counts = in->position_counts;
         a->phi = 0.0f;
     }
+    a->cal_from_rest = false;
     float kt = datasheet_kt(a) * ARM_KT_EFFICIENCY;
     a->cal_gnom = ARM_GRAVITY * load_moment(a->load_g, a->load_mm) / kt;
     a->cal_jnom = load_inertia(a, a->load_g, a->load_mm) / kt;
@@ -450,7 +603,7 @@ static void begin_calibration(arm_t *a, const arm_input_t *in)
     a->state = ARM_CALIBRATING;
     a->fail = ARM_FAIL_NONE;
     a->stop_wanted = false;
-    a->live = a->config;
+    take_config(a);
     a->progress = 0U;
     a->cal_phase = 0U;
     a->cal_since = a->steps;
@@ -468,11 +621,26 @@ static void begin_calibration(arm_t *a, const arm_input_t *in)
 
 static void record_arrival(arm_t *a);
 static void learn_update(arm_t *a);
+static void bl_clear_result(arm_bl_t *b);
+static void begin_backlash(arm_t *a);
 
 static void apply_request(arm_t *a, const arm_input_t *in)
 {
     arm_request_t r = a->request;
     a->request = ARM_REQ_NONE;
+    a->swinging = false;
+    /* Any command ends a backlash measurement (and one still waiting). */
+    if (a->state == ARM_BACKLASH || a->bl.pending) {
+        a->bl.fail = ARM_BL_FAIL_ABORT;
+        a->bl.pending = false;
+        if (a->state == ARM_BACKLASH) {
+            /* the probe has no trajectory: hold from here */
+            a->state = ARM_HOLDING;
+            a->p_ref = a->target = a->phi;
+            a->v_ref = a->a_ref = 0.0f;
+            a->arrived = true;
+        }
+    }
     /* Still arriving (low gear, not in place yet): that move is done; keep
      * its log entry and what it taught before the next one starts. */
     if (a->state == ARM_HOLDING && !a->arrived && !a->traj_active) {
@@ -480,10 +648,24 @@ static void apply_request(arm_t *a, const arm_input_t *in)
         record_arrival(a);
         learn_update(a);
     }
-    if (r == ARM_REQ_CAL) {
+    if (r == ARM_REQ_BACKLASH) {
+        bl_clear_result(&a->bl);
+        a->bl.home = nearest_bottom(a->phi);
+        if (a->state == ARM_HOLDING && !a->traj_active && fabsf(a->phi - a->bl.home) <= ARM_BL_NEAR) {
+            begin_backlash(a);
+        } else {
+            take_config(a);
+            start_move(a, a->bl.home);
+            a->state = ARM_MOVING;
+            a->bl.pending = true;
+        }
+    } else if (r == ARM_REQ_CAL) {
         begin_calibration(a, in);
-    } else if (r == ARM_REQ_MOVE) {
-        a->live = a->config;
+    } else if (r == ARM_REQ_MOVE || r == ARM_REQ_SWING) {
+        take_config(a);
+        a->swinging = r == ARM_REQ_SWING;
+        a->swing_a = a->request_target;
+        a->swing_b = a->request_target_b;
         start_move(a, a->request_target);
         a->state = ARM_MOVING;
     } else if (r == ARM_REQ_HOLD) {
@@ -526,7 +708,9 @@ void joint_arm_enter(arm_t *a, const arm_input_t *in)
     a->lag_steps = a->fast_steps = 0U;
     a->v0 = in->bus_v;
     a->id_volt = 0.0f;
+    dump_reset(a);
     a->stop_wanted = false;
+    a->swinging = false;
     a->live = a->config;
     if (a->model_ready) { a->model = a->active >= 0 ? a->sets[a->active].model : a->model; }
     a->state = arm_ok(a) ? ARM_HOLDING : ARM_OFF;
@@ -534,6 +718,10 @@ void joint_arm_enter(arm_t *a, const arm_input_t *in)
 
 void joint_arm_leave(arm_t *a, bool aborted)
 {
+    if (a->state == ARM_BACKLASH || a->bl.pending) {
+        a->bl.fail = ARM_BL_FAIL_ABORT;
+        a->bl.pending = false;
+    }
     if (a->state == ARM_CALIBRATING) {
         a->state = ARM_CAL_FAILED;
         a->fail = ARM_FAIL_ABORT;
@@ -547,8 +735,10 @@ void joint_arm_leave(arm_t *a, bool aborted)
     (void)aborted;
     a->running = false;
     a->stop_wanted = false;
+    a->swinging = false;
     a->traj_active = false;
     a->request = ARM_REQ_NONE;
+    a->cal_from_rest = false;
     a->iq = a->id = 0.0f;
 }
 
@@ -593,6 +783,22 @@ static float min_dir_grav(const arm_t *a, float from, float to, float dir)
  * rotor never crosses the gear's backlash mid-move (braking with the full
  * current did: the rotor slammed through it and rattled). ib = 0: the
  * calibration, at its given acceleration, no S-curve. */
+/* S-curve stop distance from speed, accelerating a_al toward the target
+ * now: the acceleration ramps (jerk jk) to -dec, stays there, and ends with
+ * the tail (dec to zero over ARM_JERK_TIME). */
+static float s_curve_stop(float speed, float a_al, float dec, float jk)
+{
+    float v3 = 0.5f * dec * ARM_JERK_TIME;                    /* the tail starts here */
+    float s3 = dec * ARM_JERK_TIME * ARM_JERK_TIME / 6.0f;
+    float t1 = a_al > -dec ? (a_al + dec) / jk : 0.0f;
+    float v1 = speed + a_al * t1 - 0.5f * jk * t1 * t1;
+    float s1 = speed * t1 + 0.5f * a_al * t1 * t1 - jk * t1 * t1 * t1 / 6.0f;
+    if (v1 < 0.0f) { v1 = 0.0f; }
+    float r = v1 / (v3 > 1e-6f ? v3 : 1e-6f);
+    float sd = s1 + (r > 1.0f ? (v1 * v1 - v3 * v3) / (2.0f * dec) + s3 : s3 * r * sqrtf(r));
+    return sd > 0.0f ? sd : 0.0f;
+}
+
 static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, float dec_down,
                        float brake_av, float ib, float dt)
 {
@@ -602,6 +808,7 @@ static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, 
     float dir = d >= 0.0f ? 1.0f : -1.0f, speed = fabsf(v);
     float soft = 0.0f; /* the worst-angle rate (the floor) */
     float shape = 1.0f; /* braking here vs the planned mean (rises) */
+    float grav_dec = 0.0f; /* the deceleration the angle allows (ib > 0) */
     if (ib > 0.0f) {
         float j = a->model.j > 1e-4f ? a->model.j : 1e-4f;
         float f = a->model.fp > a->model.fn ? a->model.fp : a->model.fn;
@@ -647,6 +854,7 @@ static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, 
         if (acc > acc_cap) { acc = acc_cap; }
         if (dec > dec_cap) { dec = dec_cap; }
         if (dec_down > dec_cap) { dec_down = dec_cap; }
+        grav_dec = dec_cap;
     }
     if (dist < 2e-4f && speed < dec * ARM_DT * 2.0f) {
         a->p_ref = a->target; a->v_ref = 0.0f; a->a_ref = 0.0f;
@@ -670,6 +878,11 @@ static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, 
         if (dv < dec_up_vmax) { dec_up_vmax = dv; }
     }
     dec = down && dec_down < dec_up ? dec_down : dec_up;
+    /* shape follows gravity's braking; a lower deceleration (a low ADEC,
+     * the regeneration limit) is not gravity's: flat. Shaped, a stop
+     * planned with it ran out of distance near the bottom and jumped to
+     * zero speed 1 deg past the target. */
+    if (dec < 0.999f * grav_dec) { shape = 1.0f; }
     /* S-curve (moves): the acceleration changes at a bounded rate, so the
      * motor torque never steps. A step slams the rotor through the gear's
      * backlash or rings the gear (it clicks): starting from the bottom with
@@ -677,19 +890,17 @@ static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, 
      * taking the arm's weight back at once on arrival. Every stop ends with
      * the deceleration ramping to zero over ARM_JERK_TIME (the tail). */
     float a_al = a->a_ref * dir; /* acceleration toward the target */
-    float stop_dist = speed * speed / (2.0f * dec), jk = 0.0f, v3 = 0.0f, s3 = 0.0f;
+    float stop_dist = speed * speed / (2.0f * dec), jk = 0.0f;
     if (ib > 0.0f) {
-        jk = (acc > dec ? acc : dec) / ARM_JERK_TIME;
-        v3 = 0.5f * dec * ARM_JERK_TIME;                    /* the tail starts here */
-        s3 = dec * ARM_JERK_TIME * ARM_JERK_TIME / 6.0f;
-        /* From the acceleration now to -dec first (t1), then dec, then the tail. */
-        float t1 = a_al > -dec ? (a_al + dec) / jk : 0.0f;
-        float v1 = speed + a_al * t1 - 0.5f * jk * t1 * t1;
-        float s1 = speed * t1 + 0.5f * a_al * t1 * t1 - jk * t1 * t1 * t1 / 6.0f;
-        if (v1 < 0.0f) { v1 = 0.0f; }
-        float r = v1 / (v3 > 1e-6f ? v3 : 1e-6f);
-        stop_dist = s1 + (r > 1.0f ? (v1 * v1 - v3 * v3) / (2.0f * dec) + s3 : s3 * r * sqrtf(r));
-        if (stop_dist < 0.0f) { stop_dist = 0.0f; }
+        /* Past the top the limits drop 4-5x while the reference still
+         * accelerates at the old one: easing that off at the new, smaller
+         * jerk overran the speed limit and the stop (a jump to zero speed
+         * 7 deg past the target at 360 deg/s). The jerk scales with what
+         * the acceleration is now too. */
+        float most = acc > dec ? acc : dec;
+        if (fabsf(a_al) > most) { most = fabsf(a_al); }
+        jk = most / ARM_JERK_TIME;
+        stop_dist = s_curve_stop(speed, a_al, dec, jk);
     }
     /* Over the top into a descent: reach the top no faster than the descent
      * allows, and slow enough to stop at a target just past it with the
@@ -706,8 +917,12 @@ static void trajectory(arm_t *a, float vmax, float vdown, float acc, float dec, 
             if (vlim > v_top) { vlim = v_top; }
         }
     }
-    /* ARMHOLD plans its stop point with this: the same distance as above. */
-    a->dec_brake = speed > 1e-3f && stop_dist > 1e-6f ? speed * speed / (2.0f * stop_dist) : dec;
+    /* ARMHOLD plans its stop point with this, at the worst-angle rate: the
+     * rate above counts gravity's braking all the way to the old target; the
+     * stop re-planned to the nearer hold point has less of it and ran 1-2
+     * deg past it, then jumped to zero speed. */
+    float brake = ib > 0.0f && soft < dec ? s_curve_stop(speed, a_al, soft, jk) : stop_dist;
+    a->dec_brake = speed > 1e-3f && brake > 1e-6f ? speed * speed / (2.0f * brake) : dec;
     float acc_al;
     bool braking_to_target = false;
     if (v * dir <= 0.0f && speed > 1e-4f) {
@@ -784,8 +999,12 @@ static float regen_id(arm_t *a, float iq, float omega, float bus_v)
     float wm = omega * (float)a->motor.gear;
     float p = -a->motor.kt_motor * iq * wm;
     float id = 0.0f;
-    if (p > 0.3f && a->motor.r_phase > 0.0f) {
-        float need = (1.3f * p - 0.3f) / (1.5f * a->motor.r_phase) - iq * iq;
+    /* A dump load on the supply takes its ARMCFG share first. */
+    float hand = dump_hand_w(a);
+    float burn = 1.3f * p - 0.3f - hand;
+    bool flat = false; /* the bus at the idle level while the dump load is handed regen */
+    if (p > 0.3f && burn > 0.0f && a->motor.r_phase > 0.0f) {
+        float need = burn / (1.5f * a->motor.r_phase) - iq * iq;
         if (need > 0.0f) { id = sqrtf(need); }
     }
     if (bus_v > 1.0f) {
@@ -796,6 +1015,20 @@ static float regen_id(arm_t *a, float iq, float omega, float bus_v)
          * burns up to 8 A of Id while standing still. */
         if (fabsf(a->omega_slow) < ARM_QUIET_OMEGA) { a->v0 += (bus_v - a->v0) * (ARM_DT / ARM_V0_TAU); }
         float over = bus_v - (a->v0 + ARM_REGEN_BUS_MARGIN);
+        /* The dump load handed regen: the bus stays flat (it is there) or
+         * rises (it is not, or smaller). */
+        if (a->live.dump > 0U && !a->dump_doubt) {
+            if (bus_v > a->v0 + ARM_DUMP_DOUBT_V) {
+                if (++a->bus_high_steps >= ARM_DUMP_DOUBT_STEPS) {
+                    a->dump_doubt = true;
+                    a->dump_ok = false;
+                    a->dump_seen = 0.0f;
+                }
+            } else {
+                a->bus_high_steps = 0U;
+                flat = bus_v < a->v0 + ARM_DUMP_FLAT_V;
+            }
+        }
         /* A still arm generates nothing: the bus is back (37 V supply: at
          * V0 when a descent ends), but 3-4 A of Id faded over 2 s more, and
          * the arm at the bottom moved with it (0.05-0.3 deg after arrival). */
@@ -805,10 +1038,20 @@ static float regen_id(arm_t *a, float iq, float omega, float bus_v)
         a->id_volt = clampf(a->id_volt, 0.0f, ARM_ID_MAX);
     }
     id += a->id_volt;
-    float room = ARM_I_TOTAL_MAX * ARM_I_TOTAL_MAX - iq * iq;
+    float itot = i_limit(a, &a->live);
+    float room = itot * itot - iq * iq;
     float cap = room > 0.0f ? sqrtf(room) : 0.0f;
     if (cap > ARM_ID_MAX) { cap = ARM_ID_MAX; }
-    return -(id < cap ? id : cap);
+    if (id > cap) { id = cap; }
+    /* What reaches the bus: the motor's power less what the windings burn. */
+    float to_bus = p - 1.5f * a->motor.r_phase * (iq * iq + id * id);
+    if (flat && !a->dump_ok && to_bus >= ARM_DUMP_SEEN_W) {
+        a->dump_seen += ARM_DT;
+        if (a->dump_seen >= ARM_DUMP_SEEN_S) { a->dump_ok = true; }
+    }
+    /* A stop under way keeps the limits it was planned with. */
+    if (!a->stopping) { a->dump_ok_plan = a->dump_ok; }
+    return -id;
 }
 
 /* Nothing may flow back into the supply. Going down, the motor generates
@@ -821,8 +1064,8 @@ static float regen_id(arm_t *a, float iq, float omega, float bus_v)
  * anywhere else (gravity's help not counted, Iq possibly near zero). */
 static void regen_limits(const arm_t *a, float *vdown, float *dec_down, float *brake_av)
 {
-    float imax = (float)a->live.cur / 1000.0f;
-    if (imax > ARM_I_TOTAL_MAX) { imax = ARM_I_TOTAL_MAX; }
+    float imax = i_limit(a, &a->live);
+    float dump = dump_plan_w(a); /* W a dump load on the supply takes on top (seen) */
     const arm_model_t *m = &a->model;
     float gmax = sqrtf(m->gs * m->gs + m->gc * m->gc);
     float kw = a->motor.kt_motor * (float)a->motor.gear; /* W per A per output rad/s */
@@ -831,10 +1074,10 @@ static void regen_limits(const arm_t *a, float *vdown, float *dec_down, float *b
     /* Id stops at ARM_ID_MAX: the room is Iq^2 + Id^2, not Imax^2. */
     float i2 = imax * imax;
     float i2_brake = i2 < ARM_ID_MAX * ARM_ID_MAX ? i2 : ARM_ID_MAX * ARM_ID_MAX;
-    *brake_av = (1.5f * a->motor.r_phase * i2_brake + 0.3f) / 1.3f / (kw * j);
+    *brake_av = ((1.5f * a->motor.r_phase * i2_brake + 0.3f) / 1.3f + dump) / (kw * j);
     float room = gmax * gmax + ARM_ID_MAX * ARM_ID_MAX;
     if (room < i2) { i2 = room; }
-    float pcap = (1.5f * a->motor.r_phase * i2 + 0.3f) / 1.3f;
+    float pcap = (1.5f * a->motor.r_phase * i2 + 0.3f) / 1.3f + dump;
     float g = gmax - (m->fp < m->fn ? m->fp : m->fn);
     if (g < 0.05f) { return; }
     float v = ARM_REGEN_CRUISE * pcap / (kw * g);
@@ -845,13 +1088,19 @@ static void regen_limits(const arm_t *a, float *vdown, float *dec_down, float *b
 }
 
 /* Last resort above V0 + 8 V (the d-axis current holds the bus near
- * V0 + 0.3 V): reduce the regenerative torque itself, none at V0 + 14 V. */
+ * V0 + 0.3 V): reduce the regenerative torque itself, none 6 V on. Kept
+ * under the 55 V trip (none left at 53.5 V while the idle bus is under
+ * 50.5 V; above 52 V the cut cannot finish before the trip) but never at
+ * the idle bus: a
+ * 47 V supply started it at 45 V, a third of the braking torque gone at
+ * rest (and the calibration fit off by 10 %). There, from V0 + 2 V (an
+ * electronic load taking regen from 48 V holds the bus below that). */
 static float soften_regen(const arm_t *a, float iq, float omega, float bus_v)
 {
-    float start = a->v0 + 8.0f;
-    if (start > 45.0f) { start = 45.0f; } /* none left at 51 V, below the 55 V trip */
+    float start = fmaxf(fminf(a->v0 + 8.0f, 45.0f), a->v0 + 2.0f);
+    float end = fmaxf(fminf(start + 6.0f, 53.5f), start + 1.0f);
     if (a->v0 < 1.0f || bus_v <= start || iq * omega >= 0.0f) { return iq; }
-    return iq * clampf(1.0f - (bus_v - start) / 6.0f, 0.0f, 1.0f);
+    return iq * clampf(1.0f - (bus_v - start) / (end - start), 0.0f, 1.0f);
 }
 
 /* ------------------------------------------------------------ calibration */
@@ -1074,6 +1323,365 @@ static void record_arrival(arm_t *a)
     if (a->log_count < ARM_LOG_SIZE) { ++a->log_count; }
 }
 
+/* ------------------------------------------------------------ backlash */
+
+/* ARMBL. At the bottom the gear carries no load: a PD on a reference that
+ * creeps at 1 deg/s drives the rotor, with no feed-forward, so its current
+ * is what the motion takes. Each stroke runs across the play and on until
+ * the load is lifted about 2.5 deg: its current (20 ms means, along the
+ * stroke) a lift above what it took passing the bottom (the rotor's
+ * friction: the play is around the bottom), for 0.25 deg of travel (a
+ * knock on meeting the flank is not a lift).
+ * Inside the play the rotor needs only that friction (the 100-36 on the
+ * bench: 0.3 A moving, 0.5 A to break loose, so it sticks and slips); on a
+ * flank the load's weight adds G sin(angle past the flank). Out and back at
+ * one rotor angle the friction changes sign and the weight does not: the
+ * mean of the two currents is zero inside the play and the weight beyond
+ * it. A line through each side's means (a on x: the angle is exact, the
+ * current noisy) meets zero at that side's flank; the backlash is the
+ * distance between the two. Each stroke after the first full one makes a
+ * pair with the one before. The load must follow the rotor back down: the
+ * gear's friction holds it up the last bit (asin(friction / G)), so each
+ * line takes only the outer half of its side's means; one held up all the
+ * way halves the slope, and the slope check drops that pair: a bare arm
+ * its friction holds anywhere within a few degrees gives no value, never a
+ * wrong one. Full damping and 1 deg/s: at a quarter of the hold gains or
+ * 2 deg/s the load swung on the soft loop and the means were 0.5 deg off. */
+enum { BL_SETTLE = 0, BL_STROKE = 1, BL_ANALYZE = 2 };
+enum { BL_P_MAX = 0, BL_P_FIT, BL_P_DONE, BL_P_BAD };
+enum { BL_BAD_OVERLAP = 1, BL_BAD_PLUS, BL_BAD_MINUS, BL_BAD_SLOPE, BL_BAD_RANGE };
+
+static void bl_clear_result(arm_bl_t *b)
+{
+    memset(b->strokes, 0, sizeof(b->strokes));
+    b->done = b->valid = 0U;
+    b->stroke = 0U; /* the progress on the way to the bottom: 0, not the last run's */
+    b->result_mdeg = b->spread_mdeg = -1;
+    b->fail = ARM_BL_FAIL_NONE;
+}
+
+/* The probe's current limit: the rotor's friction (or the calibrated
+ * friction, an upper bound for it, while that is not known yet) plus twice
+ * the lift, within the motor's limit. */
+static void bl_set_cap(arm_t *a)
+{
+    arm_bl_t *b = &a->bl;
+    float f = fmaxf(b->free_ref, fmaxf(fabsf(a->model.fp), fabsf(a->model.fn)));
+    float cap = f + 2.0f * b->i_lift + 0.5f, top = i_limit(a, &a->live);
+    b->i_cap = cap < top ? cap : top;
+}
+
+static void bl_begin_stroke(arm_t *a)
+{
+    arm_bl_t *b = &a->bl;
+    b->phase = BL_STROKE;
+    b->cur = (uint8_t)(b->stroke & 1U);
+    b->sdir[b->cur] = b->dir;
+    b->n[b->cur] = 0U;
+    b->x_start = (float)b->dir * a->phi;
+    b->acc_x = b->acc_y = 0.0f;
+    b->acc_n = 0U;
+    b->sp_x = b->x_start;
+    b->sp_y = b->sp_n = 0.0f;
+    b->f_sum = 0.0f;
+    b->f_n = 0U;
+    b->above = false;
+    bl_set_cap(a);
+}
+
+static void begin_backlash(arm_t *a)
+{
+    arm_bl_t *b = &a->bl;
+    b->pending = false;
+    float g = gravity_amplitude(&a->model);
+    b->i_lift = clampf(g * sinf(ARM_BL_LIFT_DEG * DEG), ARM_BL_LIFT_MIN, ARM_BL_LIFT_MAX);
+    b->free_ref = ARM_BL_FREE_GUESS;
+    b->dir = a->phi > b->home + ARM_BL_MID ? -1 : 1; /* across the bottom first */
+    b->stroke = 0U;
+    b->phase = BL_SETTLE;
+    b->since = a->steps;
+    bl_set_cap(a);
+    a->state = ARM_BACKLASH;
+    a->p_ref = a->target = a->phi;
+    a->v_ref = a->a_ref = 0.0f;
+    a->v_ref_slow = 0.0f;
+    a->traj_active = false;
+    a->i_hold = 0.0f;
+    a->lag_steps = a->fast_steps = 0U;
+}
+
+/* The pair: the stroke just ended (cur) and the one before. Out of the
+ * angles both covered, less the turns' edges. */
+static void bl_begin_pair(arm_t *a)
+{
+    arm_bl_t *b = &a->bl;
+    const uint8_t c = b->cur, p = (uint8_t)(c ^ 1U);
+    const float pd = (float)b->sdir[p];
+    b->pass = BL_P_MAX;
+    b->k = 0U;
+    b->j = b->n[p] > 0U ? (uint16_t)(b->n[p] - 1U) : 0U;
+    b->amax = b->amin = 0.0f;
+    b->sm_n = b->sm_i = 0U;
+    b->sm_sum = 0.0f;
+    memset(b->fp, 0, sizeof(b->fp));
+    memset(b->fm, 0, sizeof(b->fm));
+    float g = gravity_amplitude(&a->model);
+    b->thr = clampf(g * sinf(ARM_BL_THR_DEG * DEG), ARM_BL_THR_MIN, ARM_BL_THR_MAX);
+    if (b->n[p] < 2U || b->n[c] < 2U) { b->pass = BL_P_BAD; return; }
+    /* along the last stroke: it ran from its start up to the turn, this one back */
+    float lo = fmaxf(pd * b->x[p][0], pd * b->x[c][b->n[c] - 1U]);
+    float hi = fminf(pd * b->x[p][b->n[p] - 1U], pd * b->x[c][0]);
+    b->u_lo = lo + ARM_BL_EDGE;
+    b->u_hi = hi - ARM_BL_EDGE;
+    if (b->u_hi - b->u_lo < ARM_BL_OVERLAP) { b->pass = BL_P_BAD; }
+}
+
+/* The next sample of this stroke with the last one's current at its
+ * angle (interpolated): their mean. False past the end; *ok false outside
+ * the overlap. */
+static bool bl_next_mean(arm_bl_t *b, float *x, float *m, bool *ok)
+{
+    const uint8_t c = b->cur, p = (uint8_t)(c ^ 1U);
+    const float pd = (float)b->sdir[p];
+    *ok = false;
+    if (b->k >= b->n[c]) { return false; }
+    *x = b->x[c][b->k];
+    float yc = b->y[c][b->k];
+    ++b->k;
+    float u = pd * *x;
+    if (u > b->u_hi || u < b->u_lo) { return true; }
+    while (b->j > 0U && pd * b->x[p][b->j - 1U] > u) { --b->j; }
+    if (b->j == 0U) { return true; }
+    float u0 = pd * b->x[p][b->j - 1U], u1 = pd * b->x[p][b->j];
+    float t = u1 > u0 ? (u - u0) / (u1 - u0) : 1.0f;
+    float yp = b->y[p][b->j - 1U] + t * (b->y[p][b->j] - b->y[p][b->j - 1U]);
+    *m = 0.5f * (yp + yc);
+    *ok = true;
+    return true;
+}
+
+/* The pair, budget samples at a time; true when done. Twice over: each
+ * side's largest smoothed mean, then the lines through its outer half.
+ * Smoothed over 0.33 deg to choose the points (the bench gear ripples
+ * +-0.15 A every 0.3 deg, the same both ways, so it stays in the means;
+ * choosing by the raw mean took the ripple's peaks near the inner end,
+ * the + line came out at half the slope); the fit takes the raw means. */
+static bool bl_analyze(arm_t *a, unsigned budget)
+{
+    arm_bl_t *b = &a->bl;
+    while (budget-- > 0U && (b->pass == BL_P_MAX || b->pass == BL_P_FIT)) {
+        float x = 0.0f, m = 0.0f;
+        bool ok;
+        if (!bl_next_mean(b, &x, &m, &ok)) {
+            if (b->pass == BL_P_FIT) { b->pass = BL_P_DONE; break; }
+            b->pass = BL_P_FIT;
+            b->k = 0U;
+            b->j = b->n[b->cur ^ 1U] > 0U ? (uint16_t)(b->n[b->cur ^ 1U] - 1U) : 0U;
+            b->amax = fmaxf(b->thr, ARM_BL_OUTER * b->amax);
+            b->amin = fminf(-b->thr, ARM_BL_OUTER * b->amin);
+            b->sm_n = b->sm_i = 0U;
+            b->sm_sum = 0.0f;
+            continue;
+        }
+        if (!ok) { continue; }
+        if (b->sm_n == ARM_BL_SMOOTH) { b->sm_sum -= b->sm_m[b->sm_i]; } else { ++b->sm_n; }
+        b->sm_x[b->sm_i] = x;
+        b->sm_m[b->sm_i] = m;
+        b->sm_sum += m;
+        b->sm_i = (uint8_t)((b->sm_i + 1U) % ARM_BL_SMOOTH);
+        if (b->sm_n < ARM_BL_SMOOTH) { continue; }
+        float sm = b->sm_sum / (float)ARM_BL_SMOOTH;
+        if (b->pass == BL_P_MAX) {
+            b->amax = fmaxf(b->amax, sm);
+            b->amin = fminf(b->amin, sm);
+            continue;
+        }
+        const uint8_t mid = (uint8_t)((b->sm_i + ARM_BL_SMOOTH / 2U) % ARM_BL_SMOOTH);
+        float xr = b->sm_x[mid] - b->home, mm = b->sm_m[mid];
+        float *f = sm >= b->amax ? b->fp : (sm <= b->amin ? b->fm : NULL);
+        if (f != NULL) {
+            f[0] += 1.0f; f[1] += xr; f[2] += mm; f[3] += xr * xr; f[4] += xr * mm; f[5] += mm * mm;
+        }
+    }
+    return b->pass == BL_P_DONE || b->pass == BL_P_BAD;
+}
+
+/* One flank: where its line (mean current on angle) meets zero. 0, or
+ * why not. */
+static uint8_t bl_flank(const float *f, float g, uint8_t few, float *x0, float *res)
+{
+    float n = f[0];
+    if (n < ARM_BL_FIT_MIN) { return few; }
+    float mx = f[1] / n, ma = f[2] / n;
+    float vx = f[3] / n - mx * mx, cxa = f[4] / n - mx * ma, va = f[5] / n - ma * ma;
+    if (!(vx > 1e-12f)) { return few; }
+    float slope = cxa / vx; /* A/rad: the load's own is G cos(lift), about G */
+    if (!(slope >= ARM_BL_SLOPE_LO * g && slope <= ARM_BL_SLOPE_HI * g)) { return BL_BAD_SLOPE; }
+    *x0 = mx - ma / slope;
+    float r = va - cxa * slope;
+    *res = r > 0.0f ? r : 0.0f;
+    return 0U;
+}
+
+/* The pair just analysed into its record. */
+static void bl_record(arm_t *a)
+{
+    arm_bl_t *b = &a->bl;
+    arm_bl_stroke_t *s = &b->strokes[b->done];
+    memset(s, 0, sizeof(*s));
+    s->dir = b->dir;
+    s->backlash_mdeg = -1;
+    s->free_ma = (int16_t)clampf(b->f_ref * 1000.0f, -32000.0f, 32000.0f);
+    s->leave_n = (uint16_t)fminf(b->fp[0], b->fm[0]);
+    float g = gravity_amplitude(&a->model), xp = 0.0f, xm = 0.0f, rp = 0.0f, rm = 0.0f;
+    uint8_t bad = b->pass == BL_P_DONE ? 0U : (uint8_t)BL_BAD_OVERLAP;
+    if (bad == 0U) { bad = bl_flank(b->fp, g, BL_BAD_PLUS, &xp, &rp); }
+    if (bad == 0U) { bad = bl_flank(b->fm, g, BL_BAD_MINUS, &xm, &rm); }
+    s->ripple_ma = (uint16_t)clampf(sqrtf(fmaxf(rp, rm)) * 1000.0f, 0.0f, 65000.0f);
+    if (bad == 0U) {
+        float bl = xp - xm;
+        if (bl > 0.0f && bl < ARM_BL_SPAN) { s->backlash_mdeg = to_mdeg(bl); } else { bad = BL_BAD_RANGE; }
+    }
+    s->bad_at = bad;
+    ++b->done;
+}
+
+static void bl_finish(arm_t *a, arm_bl_fail_t fail)
+{
+    arm_bl_t *b = &a->bl;
+    int32_t lo = 0, hi = 0;
+    int64_t sum = 0;
+    unsigned n = 0U;
+    for (unsigned i = 0U; i < b->done; ++i) {
+        int32_t v = b->strokes[i].backlash_mdeg;
+        if (v < 0) { continue; }
+        if (n == 0U || v < lo) { lo = v; }
+        if (n == 0U || v > hi) { hi = v; }
+        sum += v;
+        ++n;
+    }
+    b->valid = (uint8_t)n;
+    /* a stroke that found no flank after enough clean pairs: keep those */
+    if (fail == ARM_BL_FAIL_CONTACT && n >= ARM_BL_MIN_VALID) { fail = ARM_BL_FAIL_NONE; }
+    if (fail == ARM_BL_FAIL_NONE && n < ARM_BL_MIN_VALID) { fail = ARM_BL_FAIL_DATA; }
+    if (fail == ARM_BL_FAIL_NONE) {
+        b->result_mdeg = (int32_t)((sum + (int64_t)n / 2) / (int64_t)n);
+        b->spread_mdeg = hi - lo;
+    }
+    b->fail = fail;
+    /* Back to the bottom, and hold there. */
+    take_config(a);
+    a->state = ARM_HOLDING;
+    a->traj_active = false;
+    start_move(a, b->home);
+    a->state = ARM_MOVING;
+}
+
+static void bl_next_stroke(arm_t *a)
+{
+    arm_bl_t *b = &a->bl;
+    ++b->stroke;
+    b->dir = (int8_t)-b->dir;
+    bl_begin_stroke(a);
+}
+
+static void bl_step(arm_t *a, arm_output_t *out)
+{
+    arm_bl_t *b = &a->bl;
+    /* Half the hold Kp, the full Kd: the load (0.7 Hz on the soft loop
+     * with 15 lb at 600 mm) must not swing, or the current at an angle is
+     * its swing, not its weight. Half the Kp still reaches a lift on the
+     * 86-6 (1 A at 2.5 deg of lag) well before the 5 deg lag stop. */
+    float kp, kd;
+    gains(a, true, &kp, &kd);
+    kp *= ARM_BL_KP_GAIN;
+    slow_speed(a);
+    a->v_ref = b->phase != BL_STROKE ? 0.0f : (float)b->dir * ARM_BL_SPEED;
+    a->p_ref += a->v_ref * ARM_DT;
+    a->v_ref_slow += (a->v_ref - a->v_ref_slow) * (ARM_SLOW_WC * ARM_DT);
+    float i = kp * (a->p_ref - a->phi) + damping_raw(a, kd, a->v_ref) +
+        damping_slow(a, kd, a->v_ref_slow, a->iq);
+    i = clampf(i, -b->i_cap, b->i_cap);
+    a->iq = i;
+    a->id = 0.0f;
+    out->iq = i;
+
+    /* A runaway, or a rotor that cannot follow: a latched fault (brake). */
+    a->fast_steps = fabsf(a->omega) > ARM_BL_FAST ? (uint16_t)(a->fast_steps + 1U) : 0U;
+    a->lag_steps = fabsf(a->p_ref - a->phi) > ARM_LAG_STOP ? (uint16_t)(a->lag_steps + 1U) : 0U;
+    if (a->fast_steps >= ARM_OVERSPEED_STEPS || a->lag_steps >= ARM_LAG_FAULT_STEPS) {
+        out->fault = a->fast_steps >= ARM_OVERSPEED_STEPS ? MOTOR_FAULT_OVERSPEED : MOTOR_FAULT_STALL;
+        a->running = false;
+        return;
+    }
+
+    if (b->phase == BL_SETTLE) {
+        if (a->steps - b->since >= ARM_BL_SETTLE) { bl_begin_stroke(a); }
+    } else if (b->phase == BL_STROKE) {
+        /* Stored: one sample per 0.025 deg of rotor travel (the mean
+         * current over it), so a rotor held still (stuck, or pressed) is
+         * one sample, not hundreds. */
+        const uint8_t c = b->cur;
+        float xr = (float)b->dir * a->phi;
+        b->sp_y += i;
+        b->sp_n += 1.0f;
+        if (xr - b->sp_x >= ARM_BL_DX && b->n[c] < ARM_BL_SAMPLES) {
+            float y = b->sp_y / b->sp_n;
+            b->x[c][b->n[c]] = (float)b->dir * 0.5f * (b->sp_x + xr);
+            b->y[c][b->n[c]] = y;
+            ++b->n[c];
+            if (fabsf(a->phi - b->home) <= ARM_BL_MID) { b->f_sum += (float)b->dir * y; ++b->f_n; }
+            b->sp_x = xr;
+            b->sp_y = b->sp_n = 0.0f;
+        }
+        b->acc_x += xr;
+        b->acc_y += (float)b->dir * i;
+        if (++b->acc_n < ARM_BL_DECIM) { return; }
+        float x = b->acc_x / (float)ARM_BL_DECIM, y = b->acc_y / (float)ARM_BL_DECIM;
+        b->acc_x = b->acc_y = 0.0f;
+        b->acc_n = 0U;
+        /* Turn on the far flank, the load lifted: past the bottom, the
+         * current a lift over what it took there, for a little travel. */
+        float ref = b->f_n >= 3U ? b->f_sum / (float)b->f_n : b->free_ref;
+        bool past = x - (float)b->dir * b->home > ARM_BL_MID;
+        if (past && y >= ref + b->i_lift) {
+            if (!b->above) { b->above = true; b->above_x = x; }
+        } else {
+            b->above = false;
+        }
+        if (b->above && x - b->above_x >= ARM_BL_TURN_RUN) {
+            b->f_ref = ref;
+            b->free_ref = ref;
+            if (b->stroke >= ARM_BL_WARMUP) {
+                b->phase = BL_ANALYZE; /* the reference stops: the PD holds */
+                bl_begin_pair(a);
+            } else {
+                bl_next_stroke(a);
+            }
+        } else if (x - b->x_start > ARM_BL_SPAN || b->n[c] >= ARM_BL_SAMPLES) {
+            bl_finish(a, ARM_BL_FAIL_CONTACT);
+        }
+    } else if (bl_analyze(a, ARM_BL_WORK)) {
+        bl_record(a);
+        if (b->done >= ARM_BL_STROKES) {
+            bl_finish(a, ARM_BL_FAIL_NONE);
+        } else {
+            bl_next_stroke(a);
+        }
+    }
+}
+
+void joint_arm_backlash_report(const arm_t *a, arm_bl_report_t *r)
+{
+    const arm_bl_t *b = &a->bl;
+    r->result_mdeg = b->result_mdeg;
+    r->spread_mdeg = b->spread_mdeg;
+    r->valid = b->valid;
+    r->done = b->done;
+    r->fail = b->fail;
+    memcpy(r->strokes, b->strokes, sizeof(r->strokes));
+}
+
 /* ------------------------------------------------------------ step */
 
 void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
@@ -1088,13 +1696,18 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     if (!in->feedback_valid) {
         /* A few ms without speed (window restart): keep carrying the
          * weight, no PD; a lasting loss is an encoder fault (brake). */
-        float imax = (float)a->live.cur / 1000.0f;
+        float imax = i_limit(a, &a->live);
         a->iq = clampf(a->model.gs * fsin(a->phi) + a->model.gc * fcos(a->phi) + a->i_hold, -imax, imax);
         a->id = 0.0f;
         out->iq = a->iq;
         return;
     }
     if (a->request != ARM_REQ_NONE) { apply_request(a, in); }
+    if (a->bl.pending && a->state == ARM_HOLDING && a->arrived && !a->traj_active) { begin_backlash(a); }
+    if (a->state == ARM_BACKLASH) {
+        bl_step(a, out);
+        return;
+    }
     if (a->state != ARM_CALIBRATING && a->state != ARM_MOVING && a->state != ARM_HOLDING &&
         a->state != ARM_CAL_FAILED) {
         a->iq = a->id = 0.0f;
@@ -1118,8 +1731,7 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     /* Never ask for more acceleration than the current limit allows: moves
      * per angle (trajectory), the calibration at the worst angle (its model
      * is still being found). */
-    float ib = (float)a->live.cur / 1000.0f;
-    if (ib > ARM_I_TOTAL_MAX) { ib = ARM_I_TOTAL_MAX; }
+    float ib = i_limit(a, &a->live);
     if (cal) {
         float amax = (0.85f * ib - fabsf(a->model.gs) - (a->model.fp > a->model.fn ? a->model.fp : a->model.fn)) /
             (a->model.j > 1e-4f ? a->model.j : 1e-4f);
@@ -1143,7 +1755,13 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     if (was_active && !a->traj_active) {
         a->traj_end_step = a->steps;
         a->still_steps = 0U;
-        if (a->state == ARM_MOVING) { a->state = ARM_HOLDING; }
+        if (a->state == ARM_MOVING && a->swinging) {
+            /* Swinging: straight on to the other end, no settling, with
+             * the ARMCFG sent meanwhile if the leg fits its current. */
+            float next = a->target == a->swing_a ? a->swing_b : a->swing_a;
+            if (move_fits(a, a->target, next)) { take_config(a); }
+            start_move(a, next);
+        } else if (a->state == ARM_MOVING) { a->state = ARM_HOLDING; }
     }
 
     float s = fsin(a->phi), c = fcos(a->phi);
@@ -1181,7 +1799,7 @@ void joint_arm_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     a->quiet = a->quiet_on ? gear_share(a, kd, load) : 0.0f;
     a->ipd_out += (ipd - a->ipd_out) * (1.0f - a->quiet * (1.0f - ARM_QUIET_WC * ARM_DT));
     ipd = a->ipd_out;
-    float imax = (float)a->live.cur / 1000.0f;
+    float imax = i_limit(a, &a->live);
     /* Lock (low gear, holding after arrival): the error beyond 0.1 deg is
      * integrated, so a lasting push is pushed back until the arm is in its
      * place again, up to the current limit (Kp alone gives way 1 deg per
@@ -1312,8 +1930,11 @@ void joint_arm_brake_step(arm_t *a, const arm_input_t *in, arm_output_t *out)
     }
     /* Pure damping: the arm sinks slowly under gravity, no target. */
     float g = a->model_ready ? gravity_amplitude(&a->model) : 0.0f;
-    float kb = clampf(g / (10.0f * DEG), ARM_BRAKE_KB_MIN, ARM_KD_MAX);
-    float imax = (float)a->live.cur / 1000.0f;
+    /* Within the rotor caps: 3.6 on the 86-6, whose rotor shook at +-8 A in
+     * the backlash with 12 (bench); its bare arm then sinks at up to ~90 deg/s. */
+    float kb_top = kd_max(a);
+    float kb = clampf(g / (10.0f * DEG), ARM_BRAKE_KB_MIN < kb_top ? ARM_BRAKE_KB_MIN : kb_top, kb_top);
+    float imax = i_limit(a, &a->live);
     /* Load on the gear: gravity, and the braking current itself (all there
      * is when the zero or the model is not known yet): a sinking arm gets
      * the full damping, a resting one only the raw part (no ringing). */
@@ -1346,7 +1967,18 @@ void joint_arm_status(const arm_t *a, arm_status_t *s)
     s->fail = a->fail;
     s->bridge = a->running ? ARM_BRIDGE_RUN : (a->braking ? ARM_BRIDGE_BRAKE : ARM_BRIDGE_OFF);
     s->progress = a->state == ARM_CALIBRATING ? a->progress : (ok ? 100U : 0U);
+    if (a->running && (a->state == ARM_BACKLASH || a->bl.pending)) {
+        /* measuring, or on the way back to the bottom to start (no stroke yet: 0) */
+        s->state = ARM_BACKLASH;
+        unsigned parts = a->bl.done + (a->bl.stroke < ARM_BL_WARMUP ? a->bl.stroke : ARM_BL_WARMUP);
+        s->progress = (uint8_t)(100U * parts / (ARM_BL_STROKES + ARM_BL_WARMUP));
+    }
+    s->backlash_mdeg = a->bl.result_mdeg;
+    s->backlash_spread_mdeg = a->bl.spread_mdeg;
+    s->backlash_valid = a->bl.valid;
+    s->backlash_fail = a->bl.fail;
     s->ok = ok;
+    s->swinging = a->running && a->swinging;
     s->angle_mdeg = a->zero_valid ? to_mdeg(a->phi) : 0;
     s->target_mdeg = a->zero_valid ? to_mdeg(a->target) : 0;
     s->velocity_mdps = to_mdeg(a->omega);

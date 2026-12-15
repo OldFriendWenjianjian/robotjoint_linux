@@ -9,10 +9,18 @@ typedef struct {
     uint16_t continuous_ma, peak_ma, peak_ms, recovery_ms;
     uint16_t rise_ma_s, fall_ma_s;
 } motor_current_config_t;
-/* Host JointConsole accepts ICC/ICP 200..2000 mA and IRATE/IFRATE
- * 100..20000 mA/s. Conservative commissioning default: 0.8 A, no peak. */
+/* ICC/ICP go up to the motor's ceiling (phase peak): the datasheet's
+ * instantaneous maximum, UE6815 15 Arms = 21 A, UE9017 36 Arms = 51 A held
+ * to 40 A by the V02 board (hardware comparator near 50 A). Above the rated
+ * current (UE9017 12 Arms = 17 A, UE6815 5 Arms = 7 A) the motor heats:
+ * short runs only. IRATE/IFRATE 100..20000 mA/s. A motor's default is its
+ * ceiling (motor_default_current_config); this one (0.8 A) is only the
+ * value before any motor is chosen. */
 #define MOTOR_CURRENT_CONFIG_DEFAULT {800U, 800U, 0U, 2000U, 5000U, 5000U}
-#define MOTOR_CURRENT_CONFIG_MAX_MA 2000
+#define MOTOR_UE9017_CURRENT_MAX_MA 40000
+#define MOTOR_UE6815_CURRENT_MAX_MA 21000
+/* The largest ceiling of any motor; motor_current_config_fits() applies the motor's own. */
+#define MOTOR_CURRENT_CONFIG_MAX_MA MOTOR_UE9017_CURRENT_MAX_MA
 #define MOTOR_CURRENT_RATE_MAX_MA_S 20000U
 typedef struct { uint16_t used_ms, cool_ms; } motor_current_budget_t;
 
@@ -24,6 +32,11 @@ static inline bool motor_current_config_valid(const motor_current_config_t *c)
         c->rise_ma_s >= 100U && c->rise_ma_s <= MOTOR_CURRENT_RATE_MAX_MA_S &&
         c->fall_ma_s >= 100U && c->fall_ma_s <= MOTOR_CURRENT_RATE_MAX_MA_S &&
         c->rise_ma_s % 100U == 0U && c->fall_ma_s % 100U == 0U;
+}
+/* Valid, and within the motor's ceiling (mA). */
+static inline bool motor_current_config_fits(const motor_current_config_t *c, uint32_t max_ma)
+{
+    return motor_current_config_valid(c) && c->peak_ma <= max_ma;
 }
 static inline uint16_t motor_current_budget_limit(const volatile motor_current_config_t *c,
                                                  const volatile motor_current_budget_t *b)

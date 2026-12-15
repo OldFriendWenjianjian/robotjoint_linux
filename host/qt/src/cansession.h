@@ -13,6 +13,7 @@
 
 class SlcanBus;
 
+
 // CANopen master for one joint, following firmware/CANOPEN.md.
 // Motion: NMT, CiA 402 controlword/statusword, 0x6060, RPDO1 (PP) and RPDO2 (PV),
 // refreshed every 50 ms while the drive is enabled. Queries and parameter
@@ -43,6 +44,15 @@ public:
     void attachTransport(std::function<bool(const CanFrame &)> send, std::function<void()> close, int node);
     void receiveFrame(const CanFrame &frame);
 
+    // Automatic reopening after a link failure. Tests replace the adapter lookup and the opening.
+    struct ReconnectHooks {
+        std::function<CanAdapterRef(const CanAdapterRef &previous)> find;      // empty port: adapter not visible
+        std::function<bool(SlcanBus &bus, const QString &port)> openBus;
+        int delayMs = 1000;
+        int attempts = 5;
+    };
+    void setReconnectHooks(ReconnectHooks hooks);
+
 signals:
     void opened(bool open);
     void readyChanged(bool ready);
@@ -54,6 +64,8 @@ signals:
     void logMessage(const QString &message);
     void linkError(const QString &message);
     void countersChanged(quint64 timeouts, quint64 badFrames);
+    // Attempt n of total while reopening the adapter after a link failure; 0 when that ended.
+    void reconnecting(int attempt, int total);
 
 private:
     struct SdoResult { bool ok = false; quint32 value = 0; quint32 abort = 0; QByteArray data; };
@@ -86,7 +98,13 @@ private:
     bool selectNode(int node);
     void startIdentification();
     void identified();
-    void fail(const QString &message);
+    // recoverable: a link problem that reopening the adapter can cure (not a refused or wrong device).
+    void fail(const QString &message, bool recoverable = false);
+    void teardown();
+    bool openBus(const QString &port);
+    void reconnectNow();
+    void endReconnect();
+    void logCanCounters(const JointProtocol::Fields &fields);
     void setReady(bool ready);
     void countBadFrame();
     void emitCounters();
@@ -162,7 +180,14 @@ private:
     quint8 m_node = 1;
     bool m_open = false, m_opening = false, m_closing = false, m_ready = false, m_started = false;
     QElapsedTimer m_clock;
-    QTimer m_tick, m_sdoTimer;
+    QTimer m_tick, m_sdoTimer, m_reconnectTimer;
+    ReconnectHooks m_hooks;
+    CanAdapterRef m_adapter;
+    bool m_autoReconnect = false;
+    int m_reconnectAttempt = 0;
+    QString m_canCounters;
+    bool m_guardAdoption = false; // opened by an automatic reconnect: running motion is stopped, never adopted
+    QString m_lastUid;            // the node seen before a link loss
     quint64 m_timeouts = 0, m_badFrames = 0;
     int m_heartbeatMs = 1000;
     qint64 m_openedAt = 0, m_lastHeartbeat = -1, m_lastPdo = -1, m_lastTpdo1 = -1, m_lastNmtStart = -1;

@@ -116,7 +116,8 @@ static void test_parameter_validation(void)
 
     parameter_data_t bad = d; bad.motor = 5; CHECK(!parameter_data_valid(&bad));
     bad = d; bad.motor = 0; CHECK(!parameter_data_valid(&bad));
-    bad = d; bad.flags = 8; CHECK(!parameter_data_valid(&bad));
+    bad = d; bad.flags = 16; CHECK(!parameter_data_valid(&bad));
+    bad = d; bad.flags = PARAMETER_FLAG_FULL_CURRENT; CHECK(parameter_data_valid(&bad));
     bad = d; bad.reserved0 = 1; CHECK(!parameter_data_valid(&bad));
     bad = d; bad.loops.speed_window_ms = 30; CHECK(!parameter_data_valid(&bad));
     bad = d; bad.current.peak_ma = 100; CHECK(!parameter_data_valid(&bad));

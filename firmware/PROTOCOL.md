@@ -45,12 +45,13 @@
 |---|---|---|---|
 | `MOTOR n` | 1–4 | `OK MOTOR TYPE=n` | 确认型号。仅停机、无故障时可用。复位后必须重新发 |
 | `SPEED rpm` | 0 或 ±10…RMAX（电机侧） | 运行中：`OK SPEED RPM=x`；停机：`OK SPEED START QUEUED RPM=x`；为 0 且停机：`OK SPEED PRESET RPM=0; PWM OFF` | 停机时会先自动校准（第 7 节），再进入速度环 |
+| `IFSPEED rpm` | 0 或 ±10…RMAX（电机侧） | `OK IFSPEED RPM=x`；停机时发 0：`OK IFSPEED PRESET RPM=0; PWM OFF` | 不用编码器的速度（I/F）：电流环让一个大小为 ICC 的电流矢量按目标速度旋转，转子跟着转。不需要编码器、校准或保存的位置。启动先在 0° 通电让转子对齐（电流按 10 A/s 升起，至少 0.6 s，且等电流升满才开始转，带重载起步也是满电流；40 A 要 4 s），再以 200 rpm/s 加速；运行中可改速度（0 = 停转并用电流保持）。负载超过该电流的力矩会失步；有编码器时，编码器转速持续低于目标一半约 1 s 报堵转。PLIM=1 且编码器有效时，超出位置范围照样报限位故障（和 SPEED 一样）。只能从停机（WAIT、PWM 关）开始；运行中其他运动命令回 `ERR IFSPEED RUNNING; STOP FIRST` |
 | `POSITION n` | ±1000000000 counts（电机侧累计） | `OK POSITION COUNTS=n` | 停机时先校准再进入位置环 |
 | `MOVE n` | 相对当前位置的 counts | `OK POSITION COUNTS=目标` | |
 | `HOLD` | 无 | `OK POSITION COUNTS=当前位置` | 在当前位置保持 |
 | `START [rpm]` | 可选 rpm | `OK START QUEUED RPM=x` 或 `OK START PRESET RPM=0; PWM OFF` | 调试用 |
 | `STOP` | 无 | `OK STOP PWM OFF`（有故障时 `OK STOP PWM OFF; FAULT LATCHED`） | 任何口、任何状态都立即关 PWM，CAN 驱动回到 Switch On Disabled |
-| `RESET` | 无 | `OK RESETTING`，随后芯片复位 | 只在故障锁定（`ST=FAULT`）且 PB10 未报警时可用 |
+| `RESET` | 无 | `OK RESETTING`，随后芯片复位；故障只有通信（`FLT=1024`）且 PWM 已关、摆臂没在刹车时，不复位，回 `OK RESETTING SOFT`，型号和校准保留 | 只在故障锁定（`ST=FAULT`）且 PB10 未报警时可用 |
 
 运动命令常见失败回复：
 
@@ -73,13 +74,13 @@
 |---|---|---|---|
 | `PERF 0/1` | 1 = 打开型号最高转速与电压 | `OK PERF=n` | `ERR PERF REQUIRES CONFIRMED WAIT PWM OFF` |
 | `TUNE skp ski ppk swin` | SKP 500–5000，SKI 0–10000，PPK 4–55，SWIN 10/20/40；`TUNE RESET` 恢复默认 | `OK TUNE` | `ERR TUNE REQUIRES CONFIRMED WAIT PWM OFF AND VALID RANGE` |
-| `CURRENT icc icp ipt irt irate ifrate` | 200 ≤ ICC ≤ ICP ≤ 2000 mA，IPT 0–1000 ms，IRT 500–10000 ms，IRATE/IFRATE 100–20000 mA/s 且为 100 的倍数；`CURRENT RESET` | `OK CURRENT` | `ERR CURRENT REQUIRES STOPPED AND VALID RANGE` |
+| `CURRENT icc icp ipt irt irate ifrate` | 200 ≤ ICC ≤ ICP ≤ 电机上限 IMAX（100 系列 40000、86 系列 21000 mA），IPT 0–1000 ms，IRT 500–10000 ms，IRATE/IFRATE 100–20000 mA/s 且为 100 的倍数；`CURRENT RESET` 恢复该型号默认：ICC = ICP = IMAX，IPT 0，IRT 2000，IRATE/IFRATE 5000。这组设置管所有模式（SPEED、POSITION、IFSPEED、摆臂） | `OK CURRENT` | `ERR CURRENT REQUIRES STOPPED AND VALID RANGE` |
 | `PVEL rpm` | 1–RMAX，位置环最高转速 | `OK PVEL` | `ERR PVEL REQUIRES WAIT AND 1..RMAX` |
 | `VLIM n` | 20–1000‰（PERF=1：UE9017 至 1350，UE6815 至 1154） | `OK VLIM=n` | `ERR VLIM REQUIRES WAIT PWM OFF AND MODEL RANGE` |
 | `STARTMOD n` | 40–200‰ | `OK STARTMOD=n` | `ERR STARTMOD REQUIRES WAIT PWM OFF` |
 | `LIMIT min max` / `LIMIT OFF` | min < max，当前位置必须在范围内 | `OK LIMIT` | `ERR LIMIT REQUIRES WAIT AND CURRENT POSITION IN RANGE` |
-| `HOLDCFG k d i` / `HOLDCFG RESET` | k 1–50000 mA/°，d 1–50 mA/rpm，i 200–50000 mA（实际受 ICC/ICP 限制） | `OK HOLDCFG` | `ERR HOLDCFG REQUIRES STOPPED AND VALID RANGE` |
-| `ZEROPOS` | 当前位置设为 0 并保存（软限位须关闭） | `OK ZEROPOS` | `ERR ZEROPOS REQUIRES STOPPED LIMIT OFF` |
+| `HOLDCFG k d i` / `HOLDCFG RESET` | k 1–50000 mA/°，d 1–50 mA/rpm，i 200–50000 mA（实际受 ICC/ICP 限制；默认 = IMAX，即只受 ICC/ICP 限制） | `OK HOLDCFG` | `ERR HOLDCFG REQUIRES STOPPED AND VALID RANGE` |
+| `ZEROPOS` | 当前位置设为 0（不存 Flash；须先 `MOTOR n`，软限位须关闭） | `OK ZEROPOS` | `ERR ZEROPOS REQUIRES MOTOR SELECTION; USE MOTOR 1..4`（型号未确认，位置不变）/ `ERR ZEROPOS REQUIRES STOPPED LIMIT OFF` |
 | `PARAMSAVE` | 保存当前参数到 Flash | `OK PARAMSAVE` | `ERR PARAMETERS STATE/STORAGE/BINDING/RANGE; SAVED LIMITS MUST INCLUDE ZERO` |
 | `PARAMLOAD` | 从 Flash 载入（型号需一致） | `OK PARAMLOAD` | 同上 |
 | `PARAMDEFAULT` | 恢复默认（只改内存） | `OK PARAMDEFAULT` | 同上 |
@@ -90,7 +91,7 @@
 | `CANID n` | 1–127，只改内存并重启 CAN | `OK CANID` | `ERR CAN CONFIG REQUIRES STOP` / `ERR CAN INIT` |
 | `CANRESET` | 重启 CAN | `OK CANRESET` | 同上 |
 
-型号保存规则：`PROFILE=1` 时，复位后 `MTYPE` 仍显示保存的型号，但 `MCONF=0`；发 `MOTOR n`（同型号）后自动套用保存的参数和校准。
+型号保存规则：`PROFILE=1` 时，复位后 `MTYPE` 仍显示保存的型号，但 `MCONF=0`；发 `MOTOR n`（同型号）后自动套用保存的参数和校准。关节控制台连上这样的设备（`PROFILE=1` 且 `NVMOTOR`=`MTYPE`）后会自动发这条 `MOTOR n`，复位后再发一次；没固化型号的设备要用户自己选型号。
 
 ### 3.3 查询命令（任何时候都可用，只读）
 
@@ -149,7 +150,7 @@
 | `ST` | 启动状态（第 7 节） | `WAIT ALIGN ZERO DARM DPROBE DSET RUN FAULT` |
 | `START` | 有排队的启动 | 0/1 |
 | `AST` | ADC 自检 | `VREF` `ZERO` `PASS` |
-| `MODE` | 控制模式 | `OFF SPEED POSITION DIRPROBE OPEN CURRENT ARM`（ARM 见 ARM.md） |
+| `MODE` | 控制模式 | `OFF SPEED POSITION DIRPROBE OPEN CURRENT ARM IFSPEED`（ARM 见 ARM.md；IFSPEED 时 TGTm 是电流矢量的转速） |
 | `EN` | 使能请求 | 0/1 |
 | `MOE` | PWM 主输出 | 0/1 |
 | `FLT` | 故障位（第 8 节） | 位图 |
@@ -159,10 +160,8 @@
 | `SPDV` | 转速有效 | 0/1 |
 | `POS` | 累计位置 | counts |
 | `POSAPI` | 1 | |
-| `POSVALID` | 位置可信 | 0/1 |
-| `NVPOS` | 位置存储状态 | 0 未检查，1 已保存，2 无记录/运动中，3 写入失败，4 恢复失败（需 ZEROPOS） |
-| `POSREST` | 本次上电从 Flash 恢复了位置 | 0/1 |
-| `PFAIL` | 掉电锁定（需复位） | 0/1 |
+| `POSVALID` | 位置可用（每次上电从 0 开始，确认型号后为 1） | 0/1 |
+| `PFAIL` | 供电跌落锁定（需复位） | 0/1 |
 | `PTGT` | 位置目标 | counts |
 | `IQ` / `IQref` / `ID` | q 轴电流 / q 轴指令 / d 轴电流 | mA |
 | `PCMDm` | 位置环输出的转速指令 | 0.001 rpm |
@@ -187,6 +186,9 @@
 | `PWR` | 电源 / 温度状态位 | 位图，见第 8 节 |
 | `READY` | 可以启动 | 0/1 |
 | `HAGE` | 距上次有效主机命令 | ms |
+| `CANTEC` / `CANREC` | CAN 发送 / 接收错误计数（FDCAN ECR，≥128 为被动错误） | |
+| `CANBO` | CAN 总线关闭次数（上电以来） | |
+| `CANLOST` | CAN 接收丢失的帧数（上电以来） | |
 | `RSERR` | RS485 错误计数 | |
 
 ## 6. PARAMS 字段
@@ -196,7 +198,8 @@
 | `API` `TAPI` `CAPI` `NVAPI` `HAPI` | 均为 1 |
 | `HSTIFF` `HDAMP` `HCUR` | 位置保持刚度 mA/°、阻尼 mA/rpm、电流 mA |
 | `SKP` `SKI` `PPK` `SWIN` | 速度环 P（0.001 mA/rpm）、速度环 I（0.001 mA/(rpm·s)）、位置环 P、测速窗口 ms |
-| `ICC` `ICP` `IPT` `IRT` `IRATE` `IFRATE` | 持续电流、峰值电流 mA，峰值时间、恢复时间 ms，电流上升 / 下降速率 mA/s |
+| `IMAX` | 电机电流上限 mA（相电流峰值）：手册瞬时最大电流，UE9017 36 Arms 受板子限到 40000（硬件比较器约 50 A），UE6815 15 Arms = 21000。所有模式（ICC/ICP、IFSPEED、摆臂）都不超过它，ICC/ICP 默认就是它；软件过流跳闸比它高 5 A。超过额定（UE9017 12 Arms ≈ 17 A，UE6815 5 Arms ≈ 7 A）电机会发热，只能短时间运行；固件不保护电机温度 |
+| `ICC` `ICP` `IPT` `IRT` `IRATE` `IFRATE` | 持续电流、峰值电流 mA，峰值时间、恢复时间 ms，电流上升 / 下降速率 mA/s。所有模式的电流上限（摆臂：IPT > 0 时 ICP，否则 ICC，峰值时间用完后 ICC；IFSPEED 的电流就是 ICC）。选型号后默认 ICC = ICP = IMAX；这次改动以前保存的参数，载入时电流按这个默认（再保存一次就按保存的值） |
 | `IUSED` | 已用峰值时间 ms |
 | `NVCAL` | 已存校准：0 无，1 与本机匹配，2 不匹配，3 不支持 |
 | `NVE0` | 已存零点 |
@@ -243,7 +246,7 @@
 |---|---|
 | 0 | 硬件过流（PB10 刹车输入） |
 | 1 | 编码器 |
-| 2 | 软件过流（15 A） |
+| 2 | 软件过流（UE9017 30 A，UE6815 20 A） |
 | 3 | 校准失败 / 自检失败 |
 | 4 | 堵转（目标 > 20 rpm、实际 < 3 rpm、电流 ≥ 600 mA 持续 2 s） |
 | 5 | 超速（RMAX + 150 rpm 持续 100 ms） |

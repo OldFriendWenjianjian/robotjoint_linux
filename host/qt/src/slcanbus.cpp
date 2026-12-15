@@ -73,11 +73,25 @@ QList<SlcanBus::Adapter> SlcanBus::adapters()
         Adapter adapter;
         adapter.port = info.portName();
         adapter.description = info.description();
+        adapter.serial = info.serialNumber();
         adapter.name = adapter.description.section(QLatin1Char(' '), 0, 0, QString::SectionSkipEmpty);
         if (adapter.name.isEmpty()) adapter.name = QStringLiteral("CANable2");
         result.append(adapter);
     }
     return result;
+}
+
+CanAdapterRef SlcanBus::matchAdapter(const CanAdapterRef &previous, const QList<Adapter> &adapters)
+{
+    if (!previous.serial.isEmpty()) {
+        for (const auto &adapter : adapters)
+            if (adapter.serial == previous.serial) return {adapter.port, adapter.serial};
+        return {};
+    }
+    for (const auto &adapter : adapters)
+        if (adapter.port == previous.port) return {adapter.port, adapter.serial};
+    if (adapters.size() == 1) return {adapters.first().port, adapters.first().serial};
+    return {};
 }
 
 QByteArray SlcanBus::encode(const CanFrame &frame)
@@ -147,6 +161,7 @@ void SlcanBus::begin(QIODevice *device)
     m_input.clear();
     m_version.clear();
     m_stall.invalidate();
+    m_stallReset = false;
     m_state = State::Probing;
     m_connections.append(connect(device, &QIODevice::readyRead, this, &SlcanBus::readAvailable));
     m_connections.append(connect(device, &QIODevice::bytesWritten, this, [this] { m_stall.invalidate(); }));
@@ -185,15 +200,31 @@ bool SlcanBus::send(const CanFrame &frame)
     return write(line);
 }
 
+bool SlcanBus::resetChannel()
+{
+    if (m_state != State::Open) return false;
+    if (!write(QByteArrayLiteral("C\rS6\rO\r"))) return false;
+    emit logMessage(QStringLiteral("CAN 适配器通道已重置（C、S6、O）。"));
+    return true;
+}
+
 void SlcanBus::checkDrain()
 {
     if (m_state != State::Open || !m_device) return;
     if (m_device->bytesToWrite() <= 0) {
         m_stall.invalidate();
+        m_stallReset = false;
         return;
     }
-    if (!m_stall.isValid()) m_stall.start();
-    else if (m_stall.elapsed() > SendStallMs) fail(QStringLiteral("CAN 发送超时，请重新连接适配器"));
+    if (!m_stall.isValid()) { m_stall.start(); return; }
+    if (m_stall.elapsed() <= SendStallMs) return;
+    // First stall: restart the channel and give it one more period; the second one is fatal.
+    if (!m_stallReset) {
+        m_stallReset = true;
+        if (resetChannel() && m_stall.isValid()) m_stall.restart();
+        return;
+    }
+    fail(QStringLiteral("CAN 发送超时，请重新连接适配器"));
 }
 
 void SlcanBus::readAvailable()
@@ -268,6 +299,7 @@ void SlcanBus::release(bool sendClose)
     m_probeTimer.stop();
     m_drainTimer.stop();
     m_stall.invalidate();
+    m_stallReset = false;
     for (const auto &connection : std::as_const(m_connections)) disconnect(connection);
     m_connections.clear();
     auto *device = m_device;

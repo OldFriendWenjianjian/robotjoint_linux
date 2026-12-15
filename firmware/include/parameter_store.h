@@ -3,10 +3,13 @@
 #include "motor_control.h"
 
 /* Versioned configuration only: no enable, targets, calibration or position.
- * flags: bit 0 performance, bit 1 position limits, bit 2 load at boot. */
-#define PARAMETER_FLAG_PERFORMANCE 1U
-#define PARAMETER_FLAG_LIMITS      2U
-#define PARAMETER_FLAG_PROFILE     4U
+ * flags: bit 0 performance, bit 1 position limits, bit 2 load at boot,
+ * bit 3 saved with the motor's ceiling as the current default (without it
+ * the current settings load as that default). */
+#define PARAMETER_FLAG_PERFORMANCE  1U
+#define PARAMETER_FLAG_LIMITS       2U
+#define PARAMETER_FLAG_PROFILE      4U
+#define PARAMETER_FLAG_FULL_CURRENT 8U
 typedef struct {
     uint32_t binding, uid[3];
     uint16_t motor, flags;

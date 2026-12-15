@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "firmwareflasher.h"
 #include "telemetrywidgets.h"
 #include "slcanbus.h"
 #include "uiscale.h"
@@ -26,6 +27,7 @@
 #include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QLineEdit>
 #include <QScrollArea>
 #include <QScreen>
 #include <QSerialPortInfo>
@@ -34,6 +36,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QDateTime>
 #include <QTabWidget>
@@ -55,7 +58,8 @@ constexpr int ChannelCountRole=Qt::UserRole+1;
 QString armRefusal(const QString &reply)
 {
     const QList<QPair<QString,QString>> known={{QStringLiteral("ERR ARM NOT CALIBRATED"),QStringLiteral("摆臂未校准")},
-        {QStringLiteral("ERR ARM CURRENT"),QStringLiteral("电流余量不足")},{QStringLiteral("ERR CAN OWNS CONTROL"),QStringLiteral("CAN 控制中")}};
+        {QStringLiteral("ERR ARM CURRENT"),QStringLiteral("电流余量不足")},{QStringLiteral("ERR ARM LOAD"),QStringLiteral("重物太轻")},
+        {QStringLiteral("ERR CAN OWNS CONTROL"),QStringLiteral("CAN 控制中")}};
     for(const auto &entry:known) if(reply.startsWith(entry.first)) return entry.second;
     return reply;
 }
@@ -67,15 +71,21 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),m_session(this)
     const auto available=screen()->availableGeometry().size();
     m_receiveClock.start();
     buildUi();
+    // A wheel turn over a number or list field scrolls the page; it never edits the value.
+    for(auto *field:findChildren<QWidget*>())
+        if(qobject_cast<QAbstractSpinBox*>(field)||qobject_cast<QComboBox*>(field)) {
+            field->setFocusPolicy(Qt::StrongFocus);
+            field->installEventFilter(this);
+        }
     resize(qMin(1060,qRound(available.width()*0.90)),qMin(720,qRound(available.height()*0.90)));
     connect(&m_session,&DeviceSession::opened,this,[this](bool open){
-        m_connecting=false;
+        m_connecting=false; m_autoModelSent=false;
         m_connect->setText(open?QStringLiteral("断开连接"):QStringLiteral("连接设备"));
         m_linkStatus->setText(open?QStringLiteral("正在连接…"):QStringLiteral("未连接"));
         if (!open) {
             m_lastReceive=-1;m_rateSamples=0;m_receiveRate=0;m_checkCommunicationPending=false;
             cancelParameterWrite(QStringLiteral("连接已断开；参数写入未完成，重新连接后请先读取。"));
-            m_lastParameters.clear(); m_importedMotor=0;
+            m_lastParameters.clear(); m_importedMotor=0; m_motor->setCurrentIndex(-1);
             m_state.clear(); m_haveDeviceTime=false; m_haveMotionLog=false;
             updateOutputDisplay();
             m_positionPlot->setLive(false); m_speedPlot->setLive(false); m_currentPlot->setLive(false);
@@ -85,8 +95,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),m_session(this)
             for(const auto &key:{"userEncoder","encoderDirection","encoder2","deviceNode","deviceCanNode","deviceBaud","deviceCanBaud", "busProtection","mosProtection","motorProtection","busCurrentProtection","electricalOffset","uOffset","vOffset"})
                 m_values[key]->setText(QStringLiteral("—"));
             m_values["parameterStore"]->setText(QStringLiteral("未读取保存状态"));
-            m_values["positionStore"]->setText(QStringLiteral("位置保存状态：等待设备"));
+            m_values["positionStore"]->clear(); m_values["positionStore"]->hide();
             m_info.clear(); cancelArmSequence(); m_armAutoLoad=false; m_armLoadSent.clear(); m_armConfigSent.clear();
+            m_flashResult.clear(); m_reconfirming=false;
             updateArmDisplay();
         }
         updateAvailability();
@@ -104,6 +115,13 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),m_session(this)
         }
         updateAvailability();
     });
+    m_flasher=new FirmwareFlasher(this);
+    connect(m_flasher,&FirmwareFlasher::progress,this,[this](int percent){
+        m_flash->setText(QStringLiteral("烧写中 %1%").arg(percent));
+    });
+    connect(m_flasher,&FirmwareFlasher::outputLine,this,[this](const QString &line){appendLog(QStringLiteral("J-Link  ")+line);});
+    connect(m_flasher,&FirmwareFlasher::finished,this,&MainWindow::flashFinished);
+    connect(m_flash,&QPushButton::clicked,this,&MainWindow::flashFirmware);
     connect(&m_session,&DeviceSession::busyChanged,this,[this]{updateAvailability();});
     connect(&m_session,&DeviceSession::infoReceived,this,&MainWindow::receiveInfo);
     connect(&m_session,&DeviceSession::telemetryReceived,this,&MainWindow::receiveTelemetry);
@@ -114,13 +132,26 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),m_session(this)
         m_checkCommunicationPending=false;
         m_connecting=false; m_message->setText(s); updateAvailability();
     });
+    connect(&m_session,&DeviceSession::reconnecting,this,[this](int attempt,int total){
+        if(attempt>0) m_message->setText(QStringLiteral("重连中 %1/%2").arg(attempt).arg(total));
+        else if(m_message->text().startsWith(QStringLiteral("重连中"))) m_message->clear();
+    });
     connect(&m_session,&DeviceSession::commandFinished,this,[this](const QString &command,bool ok,const QString &reply){
+        const bool reconfirmed=m_reconfirming&&command.startsWith(QStringLiteral("MOTOR "));
+        m_reconfirming=false;
+        if(!reconfirmed) m_flashResult.clear();
         if(m_parameterWriteIndex>=0) {
             if(m_parameterWriteIndex>=m_parameterWrites.size() || command.toLatin1()!=m_parameterWrites[m_parameterWriteIndex].command || !ok) {
                 cancelParameterWrite(QStringLiteral("参数写入中止：%1。已写入项可能已生效，请重新读取。" ).arg(reply));
                 return;
             }
             else { m_parameterWriteAck=true; return; }
+        }
+        if(reconfirmed&&ok) {
+            // Sent by the console itself: the status line keeps what it said.
+            m_commandResult=m_flashResult;
+            if(!m_flashResult.isEmpty()) m_message->setText(m_flashResult);
+            updateAvailability(); return;
         }
         const bool arm=command.startsWith(QStringLiteral("ARM"));
         if(arm&&ok&&command.startsWith(QStringLiteral("ARMLOAD "))) m_armLoadSent=command.toLatin1();
@@ -138,6 +169,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent),m_session(this)
         }
         m_commandResult=ok?(command.startsWith(QStringLiteral("ARMLOAD "))?QStringLiteral("重物参数已写入"):QStringLiteral("操作已确认")):
             (reply.startsWith("ERR")?(arm?QStringLiteral("设备拒绝操作：%1").arg(armRefusal(reply)):
+                                      reply.contains(QStringLiteral("MOTOR SELECTION"))?QStringLiteral("设备拒绝操作：电机型号未确认"):
                                           QStringLiteral("设备拒绝操作，请检查运行状态和参数")):
                                     QStringLiteral("操作结果未确认，请检查连接"));
         m_message->setText(m_commandResult);
@@ -188,27 +220,37 @@ void MainWindow::buildUi()
     m_read=ui.readParameters;m_applyParameters=ui.applyParameters;m_saveParameters=ui.saveParameters;
     m_loadParameters=ui.loadParameters;m_defaultParameters=ui.defaultParameters;
     m_importParameters=ui.importParameters;m_exportParameters=ui.exportParameters;
-    m_downloadProfile=ui.downloadProfile;
+    m_downloadProfile=ui.downloadProfile; m_applyModel=ui.applyModel;
+    m_parameterTabs=ui.parameterTabs; m_motorPage=ui.motorParametersScroll;
+    m_flash=ui.flashFirmware;
     auto *positionNote=findChild<QLabel*>("positionNote");
     if(!positionNote) {
-        positionNote=new QLabel(QStringLiteral("位置保存状态：等待设备"),this);
+        positionNote=new QLabel(this);
         positionNote->setObjectName("positionNote");positionNote->setWordWrap(true);
         positionNote->setProperty("role","note");ui.positionCardLayout->addWidget(positionNote);
     }
-    m_values["positionStore"]=positionNote;
+    m_values["positionStore"]=positionNote; positionNote->clear(); positionNote->hide();
+    m_speedSource=ui.speedSource;m_speedDirection=ui.speedDirection;
     m_controlTabs=ui.controlTabs;m_speed=ui.targetSpeed;m_position=ui.targetPosition;m_positionType=ui.positionMode;
     m_send=ui.sendMotion;m_reset=ui.resetFault;m_home=ui.homePosition;m_zero=ui.zeroPosition;m_hold=ui.holdPosition;
     m_motorState=ui.motorState;m_stop=ui.stopMotor;m_message=ui.message;m_linkStatus=ui.linkStatus;m_log=ui.communicationLog;
     m_displayGear=ui.displayGear;
-    m_armPage=ui.armControlScroll;m_motionNote=ui.motionNote;m_armMass=ui.armLoadMass;m_armDistance=ui.armLoadDistance;
+    m_armPage=ui.armControlScroll; m_backlashPage=ui.backlashScroll;
+    // The arm pages are as tall as their rows (they wrap in a narrow column): no scroll bar inside the scrolling page.
+    for(auto *page:{ui.armControlScroll,ui.backlashScroll}) {
+        page->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        page->viewport()->installEventFilter(this);
+    }m_motionNote=ui.motionNote;m_armMass=ui.armLoadMass;m_armDistance=ui.armLoadDistance;
     m_armSpeed=ui.armSpeed;m_armTarget=ui.armTarget;m_armCalibrate=ui.armCalibrate;m_armMove=ui.armMove;m_armHold=ui.armHold;
-    m_armProgress=ui.armCalibrationProgress;
+    m_armSwingA=ui.armSwingA;m_armSwingB=ui.armSwingB;m_armSwing=ui.armSwing;m_armDump=ui.armDump;
+    m_armProgress=ui.armCalibrationProgress; m_backlashProgress=ui.backlashProgress; m_backlashStart=ui.backlashStart;
     m_writeButtons={ui.applyModel,ui.saveCalibration,ui.loadCalibration};
     ui.applicationVersion->setText(QCoreApplication::applicationVersion());
     QSettings settings;
     for(int i=0;i<3;++i)m_transport->setItemData(i,i);
     for(int i=0;i<4;++i)m_motor->setItemData(i,i+1);
-    m_motor->setCurrentIndex(2);
+    // Blank until the device runs a model: an unconfirmed default must not look chosen.
+    m_motor->setCurrentIndex(-1);
     m_transport->setCurrentIndex(qBound(0,settings.value("connection/type",2).toInt(),2));
     m_address->setValue(settings.value("connection/address",1).toInt());
     m_canChannel->setCurrentIndex(qBound(0,settings.value("connection/channel",0).toInt(),1));
@@ -217,6 +259,8 @@ void MainWindow::buildUi()
     m_armMass->setValue(qBound(0,settings.value("arm/grams",0).toInt(),int(JointProtocol::Arm::LoadGramsLimit))/1000.0);
     m_armDistance->setValue(settings.value("arm/millimeters",0).toInt());
     m_armSpeed->setValue(settings.value("arm/speed",180).toInt());
+    m_armSwingA->setValue(settings.value("arm/swingA",-30.0).toDouble()); m_armSwingB->setValue(settings.value("arm/swingB",30.0).toDouble());
+    m_armDump->setValue(settings.value("arm/dump",0).toInt());
     m_ports->setMinimumContentsLength(12);
     m_ports->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     m_transport->setToolTip(QStringLiteral("CAN：CANable2；RS485：USB转RS485；串口：H1，3.3 V TTL。"));
@@ -239,7 +283,7 @@ void MainWindow::buildUi()
     connect(m_transport,&QComboBox::currentIndexChanged,this,&MainWindow::updateTransport);
     connect(m_ports,&QComboBox::currentIndexChanged,this,&MainWindow::updateChannelVisibility);
     connect(m_connect,&QPushButton::clicked,this,[this]{
-        if(m_session.isOpen()||m_connecting){m_session.disconnectPort();m_connecting=false;updateAvailability();return;}
+        if(m_session.isOpen()||m_connecting){m_reconfirmModel=0;m_session.disconnectPort();m_connecting=false;updateAvailability();return;}
         if(!m_ports->currentData().isValid()||m_ports->currentData().toString().isEmpty()){
             m_message->setText(QStringLiteral("未找到适配器，请接入后刷新。"));return;
         }
@@ -271,10 +315,12 @@ void MainWindow::buildUi()
     connect(m_importParameters,&QPushButton::clicked,this,&MainWindow::importParameters);
     connect(m_exportParameters,&QPushButton::clicked,this,&MainWindow::exportParameters);
     connect(m_send,&QPushButton::clicked,this,&MainWindow::sendMotion);
+    connect(m_speedSource,&QComboBox::currentIndexChanged,this,[this]{updateAvailability();});
     connect(m_controlTabs,&QTabWidget::currentChanged,this,[this]{
-        // The arm page has its own move button; the shared one does not apply there.
-        const bool arm=m_controlTabs->currentWidget()==m_armPage;
+        // The arm pages have their own buttons; the shared one does not apply there.
+        const bool arm=m_controlTabs->currentWidget()==m_armPage||m_controlTabs->currentWidget()==m_backlashPage;
         m_send->setVisible(!arm);m_motionNote->setVisible(!arm);
+        fitArmPage();
         updateAvailability();
     });
     const auto saveLoad=[this]{
@@ -284,8 +330,15 @@ void MainWindow::buildUi()
     connect(m_armMass,&QDoubleSpinBox::valueChanged,this,saveLoad);
     connect(m_armDistance,&QSpinBox::valueChanged,this,saveLoad);
     connect(m_armSpeed,&QSpinBox::valueChanged,this,[](int speed){QSettings().setValue("arm/speed",speed);});
+    connect(m_armSwingA,&QDoubleSpinBox::valueChanged,this,[this](double a){QSettings().setValue("arm/swingA",a);updateAvailability();});
+    connect(m_armSwingB,&QDoubleSpinBox::valueChanged,this,[this](double b){QSettings().setValue("arm/swingB",b);updateAvailability();});
+    // Its own textChanged waits for Enter too (no keyboard tracking): the editor's does not.
+    for(auto *box:{m_armSwingA,m_armSwingB}) connect(box->findChild<QLineEdit*>(),&QLineEdit::textChanged,this,[this]{updateAvailability();});
+    connect(m_armDump,&QSpinBox::valueChanged,this,[](int watts){QSettings().setValue("arm/dump",watts);});
     connect(m_armCalibrate,&QPushButton::clicked,this,&MainWindow::calibrateArm);
     connect(m_armMove,&QPushButton::clicked,this,&MainWindow::moveArm);
+    connect(m_armSwing,&QPushButton::clicked,this,&MainWindow::swingArm);
+    connect(m_backlashStart,&QPushButton::clicked,this,&MainWindow::measureBacklash);
     connect(m_armHold,&QPushButton::clicked,this,[this]{if(m_armHold->isEnabled())startArmSequence({"ARMHOLD"});});
     m_armTarget->installEventFilter(this);
     m_armTimer=new QTimer(this);m_armTimer->setSingleShot(true);
@@ -429,7 +482,8 @@ bool MainWindow::controllable() const
 void MainWindow::updateAvailability()
 {
     if(!m_stop) return;
-    const bool open=m_session.isOpen(),locked=open||m_connecting,control=controllable(),idle=control&&stopped()&&!number("FLT",1);
+    const bool flashing=m_flasher&&m_flasher->running();
+    const bool open=m_session.isOpen(),locked=open||m_connecting||flashing,control=controllable(),idle=control&&stopped()&&!number("FLT",1);
     const auto enabled=[this,open](QWidget *widget,bool value){
         auto *focus=QApplication::focusWidget();
         if(!value && focus && (focus==widget || widget->isAncestorOf(focus))) {
@@ -444,8 +498,10 @@ void MainWindow::updateAvailability()
     enabled(m_canChannel,!locked&&!m_preview);
     enabled(m_address,!locked&&!m_preview&&m_transport->currentData().toInt()!=int(DeviceSession::Transport::TextUart));
     m_connect->setText(m_connecting?QStringLiteral("取消连接"):open?QStringLiteral("断开连接"):QStringLiteral("连接设备"));
-    enabled(m_connect,!m_preview&&(locked||m_ports->currentData().isValid()));
-    for(auto *b:m_writeButtons) enabled(b,idle);
+    enabled(m_connect,!m_preview&&!flashing&&(locked||m_ports->currentData().isValid()));
+    enabled(m_flash,!m_preview&&!flashing&&!m_connecting&&m_parameterWriteIndex<0&&m_armSteps.isEmpty()&&m_armStep.isEmpty());
+    const bool modelChosen=m_motor->currentIndex()>=0;
+    for(auto *b:m_writeButtons) enabled(b,idle&&(b!=m_applyModel||modelChosen));
     for(auto *p:m_parameters) enabled(p,idle);
     enabled(m_speedWindow,idle); enabled(m_performance,idle); enabled(m_limitEnabled,idle);
     enabled(m_parameters["PMIN"],idle&&m_limitEnabled->isChecked()); enabled(m_parameters["PMAX"],idle&&m_limitEnabled->isChecked());
@@ -457,16 +513,28 @@ void MainWindow::updateAvailability()
     enabled(m_saveParameters,confirmed&&store);
     enabled(m_loadParameters,confirmed&&store&&m_lastParameters.value("NVPARAM")=="1");
     enabled(m_defaultParameters,confirmed&&store);
-    enabled(m_downloadProfile,idle&&m_lastParameters.value("PROFILEAPI")=="1");
+    enabled(m_downloadProfile,idle&&modelChosen&&m_lastParameters.value("PROFILEAPI")=="1");
     enabled(m_importParameters,!m_preview&&m_parameterWriteIndex<0&&!m_session.busy());
-    enabled(m_exportParameters,!m_preview&&m_parameterWriteIndex<0&&!m_lastParameters.isEmpty());
+    enabled(m_exportParameters,!m_preview&&m_parameterWriteIndex<0&&!m_lastParameters.isEmpty()&&modelChosen);
     enabled(m_repair,!locked&&!m_preview);
     enabled(findChild<QPushButton*>("checkCommunication"),m_session.fresh()&&!m_session.busy()&&m_parameterWriteIndex<0&&!m_checkCommunicationPending);
     const bool positionKnown=!m_state.contains("POSAPI") || number("POSVALID")==1;
+    // Encoder-free speed (IFSPEED) runs on its own: no encoder, position or calibration, and no
+    // other motion may take it over (the firmware refuses both ways).
+    // Shown until a connected device says it lacks it (older firmware).
+    const bool encoderFreeSupported=m_preview||m_info.isEmpty()||JointProtocol::hasCapability(m_info,QStringLiteral("IFSPEED"));
+    if(auto *form=findChild<QFormLayout*>("speedControlForm")) form->setRowVisible(m_speedSource,encoderFreeSupported);
+    if(!encoderFreeSupported&&m_speedSource->currentIndex()!=0) m_speedSource->setCurrentIndex(0);
+    const bool encoderFreeRunning=m_state.value("MODE")=="IFSPEED";
+    const bool encoderFree=m_controlTabs->currentIndex()==1&&m_speedSource->currentIndex()==1;
     const bool motion=control && positionKnown && !number("PFAIL") && number("MCONF")==1 && !number("FLT",1) &&
-        ((stopped()&&number("READY")==1)||m_state.value("ST")=="RUN");
-    enabled(m_send,motion&&m_controlTabs->currentIndex()!=0); enabled(m_home,motion); enabled(m_hold,motion);
-    enabled(m_zero,idle&&!number("PLIM",1)&&!number("PFAIL")); enabled(m_reset,control&&m_state.value("ST")=="FAULT");
+        !encoderFreeRunning && ((stopped()&&number("READY")==1)||m_state.value("ST")=="RUN");
+    const bool encoderFreeMotion=control && !number("PFAIL") && number("MCONF")==1 && !number("FLT",1) &&
+        (stopped()||encoderFreeRunning);
+    enabled(m_send,(encoderFree?encoderFreeMotion:motion)&&m_controlTabs->currentIndex()!=0);
+    enabled(m_home,motion); enabled(m_hold,motion);
+    // The device keeps a new zero only for a confirmed model.
+    enabled(m_zero,idle&&number("MCONF")==1&&!number("PLIM",1)&&!number("PFAIL")); enabled(m_reset,control&&m_state.value("ST")=="FAULT");
     // Arm page (firmware/ARM.md): motion needs a calibrated (or predicted) arm. A braking arm can be
     // caught by a new move or hold; a failed calibration waiting at the bottom can simply be repeated.
     JointProtocol::ArmTelemetry arm;
@@ -476,18 +544,23 @@ void MainWindow::updateAvailability()
     const bool armStopped=stopped()&&number("READY")==1;
     const bool armBraking=armKnown&&arm.bridge==JointProtocol::Arm::Braking;
     const bool armMotion=armReady&&armKnown&&arm.calibrated&&(armStopped||(armBraking&&number("READY")==1)||
-        arm.state==JointProtocol::Arm::Moving||arm.state==JointProtocol::Arm::Holding);
+        arm.state==JointProtocol::Arm::Moving||arm.state==JointProtocol::Arm::Holding||arm.state==JointProtocol::Arm::Backlash);
     const bool armRetry=armKnown&&arm.state==JointProtocol::Arm::CalibrationFailed&&!armBraking;
     // ARMLOAD is accepted while the arm controller is off, ARMCFG at any time but during calibration.
     const bool armRunning=JointProtocol::armActive(m_state);
     enabled(m_armMass,armPage&&!armRunning); enabled(m_armDistance,armPage&&!armRunning);
-    enabled(m_armSpeed,armPage&&!(armKnown&&arm.state==JointProtocol::Arm::Calibrating));
+    for(auto *box:{m_armSpeed,m_armDump}) enabled(box,armPage&&!(armKnown&&arm.state==JointProtocol::Arm::Calibrating));
     // After a reset the device waits for MOTOR n (and, if the position was lost, ZEROPOS): calibration
     // sends both itself once the user confirms the arm hangs straight down.
     const bool armRecover=armSafe&&stopped()&&
         (number("MCONF")==1?number("POSVALID",1)!=1&&!number("PLIM",1):savedModelPending()); // ZEROPOS needs PLIM=0
-    enabled(m_armTarget,armPage); enabled(m_armCalibrate,(armReady&&(armStopped||armRetry))||armRecover);
-    enabled(m_armMove,armMotion); enabled(m_armHold,armMotion);
+    enabled(m_armTarget,armPage); enabled(m_armSwingA,armPage); enabled(m_armSwingB,armPage);
+    enabled(m_armCalibrate,(armReady&&(armStopped||armRetry))||armRecover);
+    // The ends as typed (the boxes apply a typed value only on Enter or leaving them).
+    const auto typed=[](QDoubleSpinBox *box){return box->valueFromText(box->cleanText());};
+    enabled(m_armMove,armMotion); enabled(m_armSwing,armMotion&&typed(m_armSwingA)!=typed(m_armSwingB)); enabled(m_armHold,armMotion);
+    // ARMBL (ARM.md 3.5): firmware that reports its result; any arm command ends a measurement under way.
+    enabled(m_backlashStart,armMotion&&m_state.contains("ARMBL")&&arm.state!=JointProtocol::Arm::Backlash);
     if(open&&!m_session.fresh()&&m_session.ready()&&!m_state.isEmpty()) m_linkStatus->setText(QStringLiteral("等待实时数据…"));
 }
 void MainWindow::receiveInfo(const JointProtocol::Fields &f)
@@ -508,27 +581,42 @@ void MainWindow::receiveTelemetry(const JointProtocol::Fields &f)
     if(receivedAt-m_rateStart>=1000){m_receiveRate=m_rateSamples*1000.0/(receivedAt-m_rateStart);m_rateStart=receivedAt;m_rateSamples=0;}
     const auto previous=m_state;
     m_state=f;
+    // Right after a flash (seconds, no power cycle: the same motor) the model that was
+    // confirmed before is confirmed again; the device starts with its saved one.
+    if(m_reconfirmModel&&m_session.fresh()&&!m_session.busy()&&stopped()) {
+        const int model=m_reconfirmModel; m_reconfirmModel=0;
+        if(!m_reconfirmUid.isEmpty()&&m_info.value("UID")==m_reconfirmUid&&
+           m_receiveClock.elapsed()<m_reconfirmUntil&&number("MCONF")!=1&&!number("FLT",1))
+            {send("MOTOR "+QByteArray::number(model)); m_reconfirming=m_session.busy();}
+    }
+    // The model saved on the board (PROFILE=1) is the motor of this joint: it is confirmed
+    // after connecting and after every reset, once each time (a refusal is not repeated).
+    if(number("MCONF")==1) m_autoModelSent=false;
+    else if(!m_autoModelSent&&savedModelPending()&&controllable()&&stopped()&&!number("FLT",1)) {
+        m_autoModelSent=true;
+        send("MOTOR "+m_state.value("MTYPE").toLatin1()); m_reconfirming=m_session.busy();
+    }
+    // A reset while connected drops the confirmation: the box goes blank unless the saved model follows.
+    if(previous.value("MCONF")=="1"&&number("MCONF")!=1&&!savedModelPending()) m_motor->setCurrentIndex(-1);
     const bool enc=number("ENC")==1,spdv=number("SPDV")==1;
     const auto position=number("POS")*360.0/16384.0;
     const auto rpm=number("SPDm")/1000.0,iq=number("IQ")/1000.0;
     m_values["bus"]->setText(QStringLiteral("%1 V").arg(number("BUSmV")/1000.0,0,'f',2));
     m_values["mos"]->setText(number("MOSOK")==1?QStringLiteral("%1 °C").arg(number("MOSmC")/1000.0,0,'f',1):QStringLiteral("无效"));
-    const QMap<QString,QString> modes={{"OFF",QStringLiteral("失能")},{"SPEED",QStringLiteral("速度")},{"POSITION",QStringLiteral("位置")},{"DIRPROBE",QStringLiteral("方向校准")},{"CURRENT",QStringLiteral("对齐电流")},{"ARM",QStringLiteral("摆臂")}};
+    const QMap<QString,QString> modes={{"OFF",QStringLiteral("失能")},{"SPEED",QStringLiteral("速度")},{"POSITION",QStringLiteral("位置")},{"DIRPROBE",QStringLiteral("方向校准")},{"CURRENT",QStringLiteral("对齐电流")},{"ARM",QStringLiteral("摆臂")},
+        {"IFSPEED",QStringLiteral("无编码器速度")}};
     m_values["mode"]->setText(modes.value(f.value("MODE"),f.value("MODE")));
     m_values["fault"]->setText(JointProtocol::faultText(quint32(number("FLT"))));
     m_values["counts"]->setText(enc?QStringLiteral("%1 Count / 16384").arg(number("ANG")):QStringLiteral("—"));
     const bool positionKnown=enc&&(!f.contains("POSAPI")||number("POSVALID")==1);
     m_values["position"]->setText(positionKnown?QStringLiteral("%1°  |  %2 Count").arg(position,0,'f',3).arg(f.value("POS")):QStringLiteral("位置无效"));
-    QString memory=QStringLiteral("此设备不支持位置掉电保持");
-    if(f.value("POSAPI")=="1") {
-        const QStringList states={QStringLiteral("正在恢复位置"),QStringLiteral("位置已保存"),QStringLiteral("位置变化，等待保存"),
-            QStringLiteral("位置保存失败"),QStringLiteral("位置未恢复，请核对机械位置后清零")};
-        memory=states.value(int(number("NVPOS")),QStringLiteral("位置保存状态未知"));
-        if(number("POSREST")==1&&number("NVPOS")==1)memory=QStringLiteral("位置已从主控板恢复");
-        if(number("PFAIL"))memory=QStringLiteral("检测到供电异常，已禁止启动，请重新上电");
-    }
-    m_values["positionStore"]->setText(memory);
-    m_values["positionStore"]->setToolTip(QStringLiteral("断电期间转轴须保持不动。静止后自动保存；位置无法恢复时须核对机械位置并重新清零。"));
+    // Position starts at 0 at every power-up: the note only shows what blocks motion
+    // (a supply dip; on older firmware with position memory, a failed restore).
+    QString note;
+    if(number("PFAIL")) note=QStringLiteral("检测到供电异常，已禁止启动，请重新上电");
+    else if(number("NVPOS")==4) note=QStringLiteral("位置未恢复，请核对机械位置后清零");
+    m_values["positionStore"]->setText(note);
+    m_values["positionStore"]->setVisible(!note.isEmpty());
     m_values["speed"]->setText(spdv?QStringLiteral("%1 rpm").arg(rpm,0,'f',2):QStringLiteral("速度反馈无效"));
     m_values["iq"]->setText(QStringLiteral("%1 A").arg(iq,0,'f',3));
     updateOutputDisplay();
@@ -544,14 +632,14 @@ void MainWindow::receiveTelemetry(const JointProtocol::Fields &f)
         return state.value("EN")=="1" || state.value("MOE")=="1" || state.value("START")=="1";
     };
     bool transition=false;
-    for(const auto &key:{"ST","MODE","EN","MOE","START","FLT","PTGT","SPDV","PFAIL","ARMST","ARMTGT"})
+    for(const auto &key:{"ST","MODE","EN","MOE","START","FLT","PTGT","SPDV","PFAIL","ARMST","ARMTGT","ARMSW"})
         transition=transition || previous.value(key)!=f.value(key);
     if(!m_preview && (transition || ((active(f)||active(previous)) &&
         (!m_haveMotionLog || quint32(now-m_lastMotionLogMs)>=200U)))) {
         QStringList values;
         for(const auto &key:{"MS","ST","MODE","EN","MOE","START","POS","PTGT","INPOS", "PVEL",
                 "SPDm","SPDV","IQ","IQref","BUSmV","PWR","FLT","HAGE","ENC","POSVALID","NVPOS","PFAIL",
-                "ARMST","ARMCALP","ARMANG","ARMTGT","ARMVEL"})
+                "ARMST","ARMCALP","ARMANG","ARMTGT","ARMVEL","ARMSW"})
             if(f.contains(key))values.append(QString::fromLatin1(key)+"="+f.value(key));
         appendLog(QStringLiteral("状态  ")+values.join(' '));
         m_lastMotionLogMs=now;m_haveMotionLog=true;
@@ -561,8 +649,9 @@ void MainWindow::receiveTelemetry(const JointProtocol::Fields &f)
     if(spdv) m_speedPlot->appendSample(m_plotTime,rpm);
     m_currentPlot->appendSample(m_plotTime,iq);
     const QStringList models={"—","100-6","100-36","86-6","86-36"};
-    m_values["model"]->setText(models.value(int(number("MTYPE")),"—")+(number("MCONF")?QStringLiteral(" · 已确认"):QStringLiteral(" · 待确认")));
-    m_speed->setRange(-int(number("RMAX",2500)),int(number("RMAX",2500)));
+    m_values["model"]->setText(number("MCONF")==1?models.value(int(number("MTYPE")),"—")+QStringLiteral(" · 已确认"):
+        savedModelPending()?models.value(int(number("MTYPE")),"—")+QStringLiteral(" · 待确认"):QStringLiteral("未确认"));
+    m_speed->setRange(0,int(number("RMAX",2500)));
     {
         // AVMAX is capped by RMAX at the output shaft: rpm * 360 / 60 / GEAR degree/s.
         const QSignalBlocker blocker(m_armSpeed);
@@ -617,6 +706,7 @@ void MainWindow::receiveParameters(const JointProtocol::Fields &f)
         communicationResult=m_session.fresh()?QStringLiteral("通信正常 · 参数已回读"):QStringLiteral("参数已读取，等待实时数据");
         appendLog(communicationResult);
     }
+    const bool firstRead=m_lastParameters.isEmpty();
     m_lastParameters=f;
     qint64 armGrams=0,armMillimeters=0;
     if(!m_preview&&!QSettings().contains("arm/grams")&&JointProtocol::integer(f,"ARMLOADG",&armGrams)&&
@@ -670,15 +760,23 @@ void MainWindow::receiveParameters(const JointProtocol::Fields &f)
         QTimer::singleShot(0,this,&MainWindow::continueParameterWrite);
         return;
     }
+    // Currents go up to the motor's ceiling (IMAX: 100 series 40 A, 86 series 21 A); 4 A on older firmware.
+    qint64 ceiling=0;
+    if(!JointProtocol::integer(f,"IMAX",&ceiling)||ceiling<200) ceiling=4000;
+    for(const auto key:{"ICC","ICP"}) m_parameters[key]->setMaximum(int(ceiling));
     for(auto i=m_parameters.begin();i!=m_parameters.end();++i) {
         qint64 n=0; if(JointProtocol::integer(f,i.key(),&n)) i.value()->setValue(int(n));
     }
     const int windowIndex=QList<int>{10,20,40}.indexOf(f.value("SWIN").toInt());
     if(windowIndex>=0) m_speedWindow->setCurrentIndex(windowIndex);
     m_performance->setCurrentIndex(f.value("PERF").toInt()); m_limitEnabled->setChecked(f.value("PLIM")=="1");
-    const int model=m_motor->findData(f.value("MTYPE").toInt()); if(model>=0) m_motor->setCurrentIndex(model);
+    // The box shows the model the device runs, or the saved one it is about to be confirmed with.
+    // An unconfirmed default leaves the user's choice (blank at first), on the page where it is made.
+    if(f.value("MCONF")=="1"||(f.value("PROFILE")=="1"&&f.value("NVMOTOR")==f.value("MTYPE"))) {
+        const int model=m_motor->findData(f.value("MTYPE").toInt()); if(model>=0) m_motor->setCurrentIndex(model);
+    } else if(firstRead) m_parameterTabs->setCurrentWidget(m_motorPage);
     m_importedMotor=0;
-    m_message->setText(!communicationResult.isEmpty()?communicationResult:
+    m_message->setText(!communicationResult.isEmpty()?communicationResult:!m_flashResult.isEmpty()?m_flashResult:
         m_commandResult.isEmpty()?QStringLiteral("参数已从设备读取。"):
         m_commandResult+QStringLiteral("；参数已回读"));
     updateAvailability();
@@ -791,6 +889,9 @@ void MainWindow::importParameters()
     QFile file(path); QString error; JointProtocol::Fields fields;
     if(!file.open(QIODevice::ReadOnly)) {m_message->setText(QStringLiteral("无法打开参数文件。"));return;}
     if(!JointParameters::fromJson(file.read(65537),&fields,&error)) {m_message->setText(error);return;}
+    // The currents may go up to the imported motor's ceiling (the connected one may differ).
+    for(const auto key:{"ICC","ICP"})
+        m_parameters[key]->setMaximum(int(JointProtocol::motorCurrentLimit(fields.value("MTYPE").toInt())));
     for(auto i=m_parameters.begin();i!=m_parameters.end();++i) i.value()->setValue(fields.value(i.key()).toInt());
     m_performance->setCurrentIndex(fields.value("PERF").toInt()); m_limitEnabled->setChecked(fields.value("PLIM")=="1");
     m_speedWindow->setCurrentIndex(QList<int>{10,20,40}.indexOf(fields.value("SWIN").toInt()));
@@ -855,6 +956,58 @@ void MainWindow::runConnectionRepair()
     appendLog(summary);
     m_message->setText(summary);
 }
+void MainWindow::flashFirmware()
+{
+    if(!m_flash->isEnabled()||m_flasher->running()) return;
+    if(!m_flasher->available()){m_message->setText(QStringLiteral("此版本没有附带固件"));return;}
+    // Halting the controller drops a held arm, and a position not yet saved is lost.
+    const auto refusal=[this]()->QString{
+        if(!m_session.isOpen()) return {};
+        if(!m_session.fresh()||!stopped()) return QStringLiteral("请先停机再烧写固件");
+        if(number("NVPOS",1)==2) return QStringLiteral("位置尚未保存，请稍候再烧写");
+        static const QRegularExpression uid(QStringLiteral("^[0-9A-Fa-f]{24}$"));
+        if(!uid.match(m_info.value("UID")).hasMatch()) return QStringLiteral("读不到设备编号，请重新连接后再烧写");
+        if(m_session.busy()) return QStringLiteral("请稍候再烧写");
+        return {};
+    };
+    if(const auto why=refusal();!why.isEmpty()){m_message->setText(why);return;}
+    const bool open=m_session.isOpen();
+    const auto question=open?QStringLiteral("烧写配套固件？\n控制器会重启。"):
+        QStringLiteral("未连接设备，无法确认电机已停止。\n仍要烧写配套固件？");
+    const bool yes=m_confirm?m_confirm(question):
+        QMessageBox::question(this,QStringLiteral("烧写固件"),question)==QMessageBox::Yes;
+    if(!yes) return;
+    // The device may have changed while the question was open.
+    if(!m_flash->isEnabled()||m_flasher->running()||m_connecting||m_session.isOpen()!=open)
+        {m_message->setText(QStringLiteral("连接状态已改变，请重试"));return;}
+    if(const auto why=refusal();!why.isEmpty()){m_message->setText(why);return;}
+    m_reconnectAfterFlash=open;
+    m_reconfirmUid=m_info.value("UID");
+    m_reconfirmModel=open&&number("MCONF")==1&&!m_reconfirmUid.isEmpty()?int(number("MTYPE")):0;
+    ++m_flashRun;
+    m_flasher->setExpectedUid(open?m_info.value("UID"):QString());
+    m_session.disconnectPort(); // also cancels an automatic reconnect that is still waiting
+    m_message->setText(QStringLiteral("正在烧写固件…"));
+    m_flasher->start();
+    updateAvailability();
+}
+void MainWindow::flashFinished(bool ok,const QString &message)
+{
+    m_flash->setText(QStringLiteral("烧写固件"));
+    m_message->setText(message);
+    if(!ok) m_reconfirmModel=0;
+    else m_reconfirmUntil=m_receiveClock.elapsed()+30000;
+    if(m_reconnectAfterFlash) {
+        m_reconnectAfterFlash=false; m_flashResult=message;
+        // The controller boots in about a second.
+        QTimer::singleShot(1500,this,[this,message,run=m_flashRun]{
+            if(run!=m_flashRun||m_session.isOpen()||m_connecting||m_flasher->running()) return;
+            m_connect->click();
+            m_message->setText(message);
+        });
+    }
+    updateAvailability();
+}
 void MainWindow::exportCommunicationLog()
 {
     const auto path=QFileDialog::getSaveFileName(this,QStringLiteral("导出通信记录"),
@@ -876,9 +1029,9 @@ void MainWindow::send(const QByteArray &command)
 void MainWindow::sendMotion()
 {
     if(m_controlTabs->currentIndex()==1) {
-        const int rpm=m_speed->value();
-        if(rpm && std::abs(rpm)<10) { m_message->setText(QStringLiteral("速度须为0或绝对值至少10 rpm。")); return; }
-        send("SPEED "+QByteArray::number(rpm));
+        const int rpm=m_speed->value()*(m_speedDirection->currentIndex()==1?-1:1);
+        if(rpm && std::abs(rpm)<10) { m_message->setText(QStringLiteral("转速须为0或至少10 rpm。")); return; }
+        send((m_speedSource->currentIndex()==1?QByteArray("IFSPEED "):QByteArray("SPEED "))+QByteArray::number(rpm));
     } else if(m_controlTabs->currentIndex()==2) send((m_positionType->currentIndex()==1?QByteArray("MOVE "):QByteArray("POSITION "))+QByteArray::number(m_position->value()));
 }
 bool MainWindow::savedModelPending() const
@@ -897,12 +1050,16 @@ QByteArray MainWindow::armConfig() const
     const auto value=[this](const char *key,qint64 fallback){
         qint64 n=0; return JointProtocol::integer(m_lastParameters,QString::fromLatin1(key),&n)?n:fallback;
     };
-    // No separate descent limit (ARM.md 3.1a): the arm goes down as fast as up, inside what the motor
-    // can burn. Without the fifth value the firmware sets it to the top speed. 10 A is the firmware default.
-    const qint64 speed=m_armSpeed->value();
-    const auto command=JointProtocol::armConfigCommand(speed,value("ARMACC",1500),value("ARMDEC",3000),value("ARMCUR",10000));
-    return command.isEmpty()?JointProtocol::armConfigCommand(speed,1500,3000,10000):command;
+    // No separate descent limit (ARM.md 3.1a): the arm goes down as fast as up (down = vmax), inside what
+    // the motor and the dump load can take. The current is what ICC/ICP allow (ARMIMAX; 10 A without it).
+    // The dump power only to firmware that has it (PARAMS ARMDUMP): older firmware refuses a sixth value.
+    qint64 known=0;
+    const qint64 speed=m_armSpeed->value(),dump=JointProtocol::integer(m_lastParameters,"ARMDUMP",&known)?m_armDump->value():-1;
+    const auto command=JointProtocol::armConfigCommand(speed,value("ARMACC",1500),value("ARMDEC",3000),armCurrent(),speed,dump);
+    return command.isEmpty()?JointProtocol::armConfigCommand(speed,1500,3000,10000,speed,dump):command;
 }
+qint64 MainWindow::armCurrent() const
+{ qint64 n=0; return JointProtocol::integer(m_lastParameters,"ARMIMAX",&n)?n:10000; }
 bool MainWindow::armLoadPending() const
 {
     qint64 grams=0,millimeters=0;
@@ -912,10 +1069,12 @@ bool MainWindow::armLoadPending() const
 }
 bool MainWindow::armConfigPending() const
 {
-    qint64 speed=0,down=0;
+    qint64 speed=0,down=0,dump=0,current=0;
     if(JointProtocol::integer(m_lastParameters,"ARMVMAX",&speed))
         // An older separate descent limit (ARMVDN below the top speed) is cleared with the next move.
-        return speed!=m_armSpeed->value()||(JointProtocol::integer(m_lastParameters,"ARMVDN",&down)&&down!=speed);
+        return speed!=m_armSpeed->value()||(JointProtocol::integer(m_lastParameters,"ARMVDN",&down)&&down!=speed)||
+            (JointProtocol::integer(m_lastParameters,"ARMDUMP",&dump)&&dump!=m_armDump->value())||
+            (JointProtocol::integer(m_lastParameters,"ARMCUR",&current)&&current!=armCurrent());
     return armConfig()!=m_armConfigSent;
 }
 void MainWindow::calibrateArm()
@@ -942,9 +1101,14 @@ void MainWindow::calibrateArm()
         if(!confirmModel||m_state.value("MTYPE")!=type||!savedModelPending()) return;
         steps.append("MOTOR "+type.toLatin1());
     }
-    // Skipped when the position is valid by then (continueArmSequence): the arm hangs down, a sound zero.
-    if(number("MCONF")!=1||number("POSVALID",1)!=1) steps.append("ZEROPOS");
+    // A fresh zero every time: the user just confirmed the arm hangs straight down, and a stored position
+    // is stale after a repair or a remount (2026-12-14: 174 deg off, the calibration stalled). Not while
+    // the arm controller runs; with soft limits on (refused) only when the position is lost.
+    if(!JointProtocol::armActive(m_state)&&((stopped()&&!number("PLIM",1))||number("MCONF")!=1||number("POSVALID",1)!=1))
+        steps.append("ZEROPOS");
     if(!JointProtocol::armActive(m_state)) steps.append(armLoad());
+    // The current the load needs (the motor's maximum) before the calibration checks it, as before a move.
+    if(armConfigPending()) steps.append(armConfig());
     steps.append("ARMCAL");
     startArmSequence(steps);
 }
@@ -952,13 +1116,27 @@ void MainWindow::moveArm()
 {
     m_armTarget->interpretText();
     if(!m_armMove->isEnabled()) return;
-    const auto target=JointProtocol::armMoveCommand(qRound64(m_armTarget->value()*1000));
-    if(target.isEmpty()) return;
+    startArmMotion(JointProtocol::armMoveCommand(qRound64(m_armTarget->value()*1000)));
+}
+void MainWindow::swingArm()
+{
+    m_armSwingA->interpretText(); m_armSwingB->interpretText();
+    if(!m_armSwing->isEnabled()) return;
+    startArmMotion(JointProtocol::armSwingCommand(qRound64(m_armSwingA->value()*1000),qRound64(m_armSwingB->value()*1000)));
+}
+void MainWindow::measureBacklash()
+{
+    if(!m_backlashStart->isEnabled()) return;
+    startArmMotion("ARMBL");
+}
+void MainWindow::startArmMotion(const QByteArray &command)
+{
+    if(command.isEmpty()) return;
     QList<QByteArray> steps;
     // ARMLOAD only with the arm controller off (a running arm keeps the device's load); ARMCFG also while holding.
     if(!JointProtocol::armActive(m_state)&&armLoadPending()) steps.append(armLoad());
     if(armConfigPending()) steps.append(armConfig());
-    steps.append(target);
+    steps.append(command);
     startArmSequence(steps);
 }
 void MainWindow::startArmSequence(const QList<QByteArray> &steps)
@@ -975,14 +1153,14 @@ void MainWindow::continueArmSequence()
     // A motion command from standstill waits for READY=1 (at most 2 s): saving ARMLOAD/ARMCFG to flash
     // and MOTOR n drop it for a moment, and the device refuses motion while not ready.
     const auto &next=m_armSteps.first();
-    const bool motion=next=="ARMCAL"||next=="ARMHOLD"||next.startsWith("ARM ");
+    const bool motion=next=="ARMCAL"||next=="ARMHOLD"||next=="ARMBL"||next.startsWith("ARM ")||next.startsWith("ARMSWING ");
     if(!motion) m_armReadyWait.invalidate();
     else if(!m_armReadyWait.isValid()) m_armReadyWait.start();
     if(motion&&stopped()&&number("READY")!=1&&m_armReadyWait.elapsed()<2000) {
         m_armTimer->start(50); updateAvailability(); return;
     }
     m_armStep=m_armSteps.takeFirst();
-    if(m_armStep=="ZEROPOS"&&number("POSVALID",1)==1) { m_armStep.clear(); m_armTimer->start(0); updateAvailability(); return; }
+    if(m_armStep=="ZEROPOS"&&number("POSVALID",1)==1&&number("PLIM",1)) { m_armStep.clear(); m_armTimer->start(0); updateAvailability(); return; }
     m_commandResult.clear();
     if(!m_session.requestCommand(m_armStep)) {
         cancelArmSequence();
@@ -1012,8 +1190,10 @@ void MainWindow::updateArmDisplay()
         else calibration=arm.failure?failed:QStringLiteral("未校准");
     }
     m_values["armCalibration"]->setText(calibration);
-    const QStringList states={QStringLiteral("关闭"),QStringLiteral("校准中"),QStringLiteral("移动中"),QStringLiteral("刹车保持"),QStringLiteral("关闭")};
-    m_values["armState"]->setText(!known?none:arm.bridge==JointProtocol::Arm::Braking?QStringLiteral("刹车下放"):states.value(arm.state,none));
+    const QStringList states={QStringLiteral("关闭"),QStringLiteral("校准中"),QStringLiteral("移动中"),QStringLiteral("刹车保持"),QStringLiteral("关闭"),
+        QStringLiteral("齿隙测量")};
+    m_values["armState"]->setText(!known?none:arm.bridge==JointProtocol::Arm::Braking?QStringLiteral("刹车下放"):
+        arm.swinging?QStringLiteral("摆动"):states.value(arm.state,none));
     const auto degrees=[](qint64 millidegrees){return QStringLiteral("%1°").arg(millidegrees/1000.0,0,'f',3);};
     m_values["armAngle"]->setText(known&&arm.calibrated?degrees(arm.angle):none);
     // Zero error and zero settling time: no move has been recorded yet.
@@ -1021,9 +1201,41 @@ void MainWindow::updateArmDisplay()
     m_values["armError"]->setText(settled?degrees(arm.error):none);
     m_values["armSettle"]->setText(settled?QStringLiteral("%1 ms").arg(arm.settleMs):none);
     m_values["armMoves"]->setText(known?QStringLiteral("%1 次").arg(arm.moves):none);
+    // Gear backlash (ARMBL): the last result, or the progress while measuring.
+    const bool measuring=known&&arm.state==JointProtocol::Arm::Backlash;
+    m_backlashProgress->setVisible(measuring); m_values["backlashStatus"]->setVisible(!measuring);
+    m_backlashProgress->setValue(measuring?arm.progress:0);
+    const bool result=known&&!measuring&&arm.backlash>=0;
+    m_values["backlashResult"]->setText(result?degrees(arm.backlash):none);
+    m_values["backlashSpread"]->setText(result&&arm.backlashSpread>=0?degrees(arm.backlashSpread):none);
+    QString status=none;
+    if(known&&!arm.calibrated) status=QStringLiteral("未校准");
+    else if(known&&arm.backlashFailure==3) status=JointProtocol::armBacklashFailureText(3);
+    else if(known&&arm.backlashFailure) status=QStringLiteral("失败：%1").arg(JointProtocol::armBacklashFailureText(arm.backlashFailure));
+    else if(result) status=QStringLiteral("已完成 · %1 次").arg(arm.backlashStrokes);
+    m_values["backlashStatus"]->setText(status);
+}
+void MainWindow::fitArmPage()
+{
+    for(auto *widget:{m_armPage,m_backlashPage}) {
+        auto *scroll=static_cast<QScrollArea*>(widget);
+        QWidget *page=scroll->widget();
+        if(!page) continue;
+        // Only while it is the open tab: the tab stack is as tall as its tallest page.
+        const int width=scroll->viewport()->width();
+        const int height=m_controlTabs->currentWidget()!=widget?0:
+            (page->hasHeightForWidth()?page->heightForWidth(width):page->sizeHint().height())+scroll->height()-scroll->viewport()->height();
+        if(scroll->minimumHeight()!=height) scroll->setMinimumHeight(height);
+    }
 }
 bool MainWindow::eventFilter(QObject *watched,QEvent *event)
 {
+    if(event->type()==QEvent::Wheel&&(qobject_cast<QAbstractSpinBox*>(watched)||qobject_cast<QComboBox*>(watched))) {
+        event->ignore(); // propagate to the enclosing scroll area
+        return true;
+    }
+    if(m_armPage&&event->type()==QEvent::Resize&&(watched==static_cast<QScrollArea*>(m_armPage)->viewport()||
+        watched==static_cast<QScrollArea*>(m_backlashPage)->viewport())) fitArmPage();
     if(watched==m_armTarget&&event->type()==QEvent::KeyPress) {
         const auto key=static_cast<QKeyEvent*>(event)->key();
         if((key==Qt::Key_Return||key==Qt::Key_Enter)&&m_armMove->isEnabled()) { moveArm(); return true; }
@@ -1042,7 +1254,12 @@ void MainWindow::appendLog(const QString &line)
     if(file.size()>5*1024*1024){QFile::remove(path+".previous");file.rename(path+".previous");file.setFileName(path);}
     if(file.open(QIODevice::WriteOnly|QIODevice::Append))file.write(entry.toUtf8()+'\n');
 }
-void MainWindow::closeEvent(QCloseEvent *event) { saveConnectionSettings();m_session.disconnectPort(); event->accept(); }
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    // Stopping OpenOCD halfway leaves the controller without a working program.
+    if(m_flasher->running()){m_message->setText(QStringLiteral("烧写中，请等待完成"));event->ignore();return;}
+    saveConnectionSettings();m_session.disconnectPort(); event->accept();
+}
 void MainWindow::showPreviewData()
 {
     m_preview=true;

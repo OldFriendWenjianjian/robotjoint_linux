@@ -1,4 +1,5 @@
 #include "cansession.h"
+#include "fakecanable.h"
 #include "fakejoint.h"
 #include "slcanbus.h"
 #include "testwait.h"
@@ -17,8 +18,6 @@
 #endif
 
 namespace {
-const QByteArray Version = "16e7497-dirty github.com/normaldotcom/canable2.git";
-
 CanFrame frame(quint32 id, const QByteArray &data, bool extended = false)
 {
     CanFrame result;
@@ -32,37 +31,6 @@ bool same(const CanFrame &a, const CanFrame &b)
 {
     return a.id == b.id && a.data == b.data && a.extended == b.extended;
 }
-
-// Simulates the CANable2 USB CDC endpoint: commands are silent, only V answers.
-class FakeCanable final : public QIODevice {
-public:
-    FakeCanable() { open(ReadWrite | Unbuffered); }
-    QByteArray written;
-    bool answerVersion = true;
-    void inject(const QByteArray &bytes) { m_incoming += bytes; emit readyRead(); }
-    bool isSequential() const override { return true; }
-    qint64 bytesAvailable() const override { return m_incoming.size() + QIODevice::bytesAvailable(); }
-
-protected:
-    qint64 readData(char *data, qint64 size) override
-    {
-        const auto n = qMin(size, qint64(m_incoming.size()));
-        std::memcpy(data, m_incoming.constData(), size_t(n));
-        m_incoming.remove(0, n);
-        return n;
-    }
-    qint64 writeData(const char *data, qint64 size) override
-    {
-        const QByteArray bytes(data, size);
-        written += bytes;
-        if (answerVersion && bytes.contains("V\r"))
-            QTimer::singleShot(0, this, [this] { inject(Version + '\r'); });
-        return size;
-    }
-
-private:
-    QByteArray m_incoming;
-};
 
 #ifdef Q_OS_UNIX
 // A pseudo terminal stands in for /dev/ttyACM*, so QSerialPort runs its real open path.
@@ -256,6 +224,273 @@ private slots:
         QVERIFY(!bus.open(QStringLiteral("/dev/ttyJointConsoleMissing")));
         QCOMPARE(failed.size(), 1);
         QVERIFY(!bus.isOpen());
+    }
+
+    void resetChannelRestartsTheAdapterOnce()
+    {
+        FakeCanable device;
+        SlcanBus bus;
+        QStringList logs;
+        QObject::connect(&bus, &SlcanBus::logMessage, &bus, [&](const QString &m) { logs << m; });
+        QVERIFY(!bus.resetChannel()); // closed
+        bus.openDevice(&device);
+        QTRY_VERIFY_WITH_TIMEOUT(bus.isOpen(), 500);
+        logs.clear();
+        device.written.clear();
+        QVERIFY(bus.resetChannel());
+        QCOMPARE(device.written, QByteArray("C\rS6\rO\r"));
+        QCOMPARE(logs.size(), 1);
+        QVERIFY(bus.isOpen());
+    }
+
+    void sendStallResetsTheChannelBeforeFailing()
+    {
+        FakeCanable device;
+        SlcanBus bus;
+        QSignalSpy failed(&bus, &SlcanBus::failed);
+        bus.openDevice(&device);
+        QTRY_VERIFY_WITH_TIMEOUT(bus.isOpen(), 500);
+        device.written.clear();
+        device.undrained = 24; // the endpoint stops taking bytes
+        QTRY_VERIFY_WITH_TIMEOUT(device.written.contains("C\rS6\rO\r"), 2000);
+        QVERIFY(failed.isEmpty());
+        QVERIFY(bus.isOpen());
+        QTRY_COMPARE_WITH_TIMEOUT(failed.size(), 1, 3000);
+        QCOMPARE(device.written.count("C\rS6\rO\r"), 1);
+        QVERIFY(failed.first().first().toString().contains(QStringLiteral("发送超时")));
+    }
+
+    void firstSdoTimeoutResetsTheChannel()
+    {
+        FakeCanable device;
+        JointBus bus;
+        bus.attach(device);
+        CanSession::ReconnectHooks hooks;
+        hooks.openBus = [&](SlcanBus &adapter, const QString &) { return adapter.openDevice(&device); };
+        CanSession session;
+        session.setReconnectHooks(hooks);
+        QStringList logs;
+        QObject::connect(&session, &CanSession::logMessage, &session, [&](const QString &m) { logs << m; });
+        QSignalSpy errors(&session, &CanSession::linkError);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        bool dropped = false;
+        bus.joint.drop = [&](const CanFrame &frame) {
+            if (dropped || frame.id != 0x587U) return false;
+            dropped = true;
+            return true;
+        };
+        QVERIFY(waitUntil([&] { return device.written.contains("C\rS6\rO\r"); }, 3000));
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        QCOMPARE(device.written.count("C\rS6\rO\r"), 1);
+        QVERIFY(errors.isEmpty());
+        QVERIFY(session.isOpen());
+        QCOMPARE(logs.filter(QStringLiteral("通道已重置")).size(), 1);
+    }
+
+    void reopensTheAdapterAfterLinkLoss()
+    {
+        FakeCanable first, second;
+        JointBus bus;
+        QStringList opened;
+        QList<CanAdapterRef> lookups;
+        CanSession::ReconnectHooks hooks;
+        hooks.delayMs = 30;
+        // The adapter came back as ttyACM0 with the same USB serial number.
+        hooks.find = [&](const CanAdapterRef &previous) {
+            lookups << previous;
+            const QString serial = QStringLiteral("2090336C3845");
+            // First lookup (open): the adapter is listed as ttyACM1. Later: only as ttyACM0.
+            return CanAdapterRef{previous.serial.isEmpty() ? previous.port : QStringLiteral("ttyACM0"), serial};
+        };
+        hooks.openBus = [&](SlcanBus &adapter, const QString &port) {
+            opened << port;
+            FakeCanable &device = opened.size() == 1 ? first : second;
+            bus.lost = false;
+            bus.attach(device);
+            return adapter.openDevice(&device);
+        };
+        CanSession session;
+        session.setReconnectHooks(hooks);
+        QSignalSpy errors(&session, &CanSession::linkError);
+        QSignalSpy reconnecting(&session, &CanSession::reconnecting);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        bus.lost = true; // 16:33 style blackout: both directions silent, no USB event
+        QVERIFY(waitUntil([&] { return !reconnecting.isEmpty(); }, 5000));
+        QCOMPARE(reconnecting.first().at(0).toInt(), 1);
+        QCOMPARE(reconnecting.first().at(1).toInt(), 5);
+        QCOMPARE(errors.size(), 1);
+        QVERIFY(waitUntil([&] { return opened.size() == 2 && session.fresh() && !session.busy(); }, 5000));
+        QCOMPARE(opened, QStringList({QStringLiteral("ttyACM1"), QStringLiteral("ttyACM0")}));
+        QCOMPARE(lookups.last().serial, QStringLiteral("2090336C3845"));
+        QCOMPARE(reconnecting.last().at(0).toInt(), 0);
+        QCOMPARE(errors.size(), 1);
+        QVERIFY(session.isOpen());
+        // Reconnecting identifies the node; it never enables, resets a fault or sends a control word.
+        QVERIFY(bus.joint.controlwords.isEmpty());
+        QCOMPARE(bus.joint.nmt, CanOpen::Nmt::Operational);
+    }
+
+    void userDisconnectDoesNotReconnect()
+    {
+        FakeCanable device;
+        JointBus bus;
+        int opens = 0;
+        CanSession::ReconnectHooks hooks;
+        hooks.delayMs = 20;
+        hooks.openBus = [&](SlcanBus &adapter, const QString &) { ++opens; bus.attach(device); return adapter.openDevice(&device); };
+        CanSession session;
+        session.setReconnectHooks(hooks);
+        QSignalSpy reconnecting(&session, &CanSession::reconnecting);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        session.disconnectPort();
+        spin(200);
+        QCOMPARE(opens, 1);
+        QVERIFY(reconnecting.isEmpty());
+        QVERIFY(!session.isOpen());
+        // Also while a reconnect is waiting.
+        hooks.delayMs = 400;
+        session.setReconnectHooks(hooks);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QCOMPARE(opens, 2);
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        bus.lost = true;
+        QVERIFY(waitUntil([&] { return !reconnecting.isEmpty(); }, 5000));
+        session.disconnectPort();
+        QCOMPARE(reconnecting.last().at(0).toInt(), 0);
+        spin(600);
+        QCOMPARE(opens, 2);
+        QVERIFY(!session.isOpen());
+    }
+
+    void givesUpAfterTheLastAttempt()
+    {
+        FakeCanable device;
+        JointBus bus;
+        int opens = 0;
+        CanSession::ReconnectHooks hooks;
+        hooks.delayMs = 10;
+        hooks.attempts = 3;
+        hooks.find = [](const CanAdapterRef &) { return CanAdapterRef(); }; // the adapter never comes back
+        hooks.openBus = [&](SlcanBus &adapter, const QString &) { ++opens; bus.attach(device); return adapter.openDevice(&device); };
+        CanSession session;
+        session.setReconnectHooks(hooks);
+        QSignalSpy errors(&session, &CanSession::linkError);
+        QSignalSpy reconnecting(&session, &CanSession::reconnecting);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        bus.lost = true;
+        QVERIFY(waitUntil([&] { return errors.size() == 2; }, 6000));
+        QCOMPARE(reconnecting.size(), 4); // 1/3, 2/3, 3/3, then the end
+        QCOMPARE(reconnecting.at(2).at(0).toInt(), 3);
+        QCOMPARE(reconnecting.last().at(0).toInt(), 0);
+        QCOMPARE(opens, 1);
+        spin(100);
+        QCOMPARE(reconnecting.size(), 4);
+        QVERIFY(!session.isOpen());
+    }
+
+    void refusedDeviceIsNotRetried()
+    {
+        FakeCanable device;
+        JointBus bus;
+        bus.joint.version = 0x00010005; // too old: a refusal, not a link fault
+        int opens = 0;
+        CanSession::ReconnectHooks hooks;
+        hooks.delayMs = 10;
+        hooks.openBus = [&](SlcanBus &adapter, const QString &) { ++opens; bus.attach(device); return adapter.openDevice(&device); };
+        CanSession session;
+        session.setReconnectHooks(hooks);
+        QSignalSpy errors(&session, &CanSession::linkError);
+        QSignalSpy reconnecting(&session, &CanSession::reconnecting);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QVERIFY(waitUntil([&] { return !errors.isEmpty(); }, 3000));
+        spin(150);
+        QCOMPARE(opens, 1);
+        QVERIFY(reconnecting.isEmpty());
+    }
+
+    void automaticReconnectStopsRunningMotion()
+    {
+        FakeCanable first, second;
+        JointBus bus;
+        QStringList logs;
+        int opens = 0;
+        CanSession::ReconnectHooks hooks;
+        hooks.delayMs = 30;
+        hooks.openBus = [&](SlcanBus &adapter, const QString &) {
+            FakeCanable &device = ++opens == 1 ? first : second;
+            bus.lost = false;
+            bus.attach(device);
+            return adapter.openDevice(&device);
+        };
+        CanSession session;
+        session.setReconnectHooks(hooks);
+        QObject::connect(&session, &CanSession::logMessage, &session, [&](const QString &m) { logs << m; });
+        QSignalSpy reconnecting(&session, &CanSession::reconnecting);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        // Encoder-free speed runs on the node; the session adopts it and keeps it alive.
+        bus.joint.ifSpeed = true;
+        QVERIFY(waitUntil([&] { return !logs.filter(QStringLiteral("摆臂运动中")).isEmpty(); }, 3000));
+        bus.joint.lastSdo = 0;
+        bus.lost = true;
+        QVERIFY(waitUntil([&] { return !reconnecting.isEmpty(); }, 5000));
+        QVERIFY(waitUntil([&] { return opens == 2 && !logs.filter(QStringLiteral("已发送停止")).isEmpty(); }, 5000));
+        QVERIFY(waitUntil([&] { return !bus.joint.ifSpeed; }, 3000));
+        QVERIFY(bus.joint.console.contains("STOP"));
+        QCOMPARE(bus.joint.ifSpeedWatchdogStops, 0); // stopped by the host, not by the 1.5 s timeout
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        QCOMPARE(logs.filter(QStringLiteral("摆臂运动中")).size(), 1); // no keepalive restarted
+        QVERIFY(bus.joint.controlwords.isEmpty() || bus.joint.controlwords.last() == 0);
+    }
+
+    void adapterSerialMustMatchAfterReenumeration()
+    {
+        SlcanBus::Adapter a, b;
+        a.port = QStringLiteral("ttyACM0"); a.serial = QStringLiteral("AAAA");
+        b.port = QStringLiteral("ttyACM1"); b.serial = QStringLiteral("BBBB");
+        // The remembered adapter came back under another name: followed by its serial.
+        auto ref = SlcanBus::matchAdapter({QStringLiteral("ttyACM1"), QStringLiteral("AAAA")}, {a, b});
+        QCOMPARE(ref.port, QStringLiteral("ttyACM0"));
+        // It is gone: neither the same port name nor the only adapter present is taken over.
+        QVERIFY(SlcanBus::matchAdapter({QStringLiteral("ttyACM0"), QStringLiteral("AAAA")}, {b}).port.isEmpty());
+        QVERIFY(SlcanBus::matchAdapter({QStringLiteral("ttyACM1"), QStringLiteral("CCCC")}, {a, b}).port.isEmpty());
+        // Serial unknown: the port name, then the only adapter.
+        QCOMPARE(SlcanBus::matchAdapter({QStringLiteral("ttyACM1"), {}}, {a, b}).serial, QStringLiteral("BBBB"));
+        QCOMPARE(SlcanBus::matchAdapter({QStringLiteral("ttyACM7"), {}}, {a}).port, QStringLiteral("ttyACM0"));
+        QVERIFY(SlcanBus::matchAdapter({QStringLiteral("ttyACM7"), {}}, {a, b}).port.isEmpty());
+    }
+
+    void reconnectToAnotherJointIsRefused()
+    {
+        FakeCanable first, second;
+        JointBus bus;
+        int opens = 0;
+        CanSession::ReconnectHooks hooks;
+        hooks.delayMs = 30;
+        hooks.openBus = [&](SlcanBus &adapter, const QString &) {
+            FakeCanable &device = ++opens == 1 ? first : second;
+            bus.lost = false;
+            bus.attach(device);
+            return adapter.openDevice(&device);
+        };
+        CanSession session;
+        session.setReconnectHooks(hooks);
+        QSignalSpy errors(&session, &CanSession::linkError);
+        QSignalSpy reconnecting(&session, &CanSession::reconnecting);
+        QVERIFY(session.open(QStringLiteral("ttyACM1"), 7));
+        QVERIFY(waitUntil([&] { return session.fresh() && !session.busy(); }, 3000));
+        bus.lost = true;
+        QVERIFY(waitUntil([&] { return !reconnecting.isEmpty(); }, 5000));
+        bus.joint.uid = "0011223344556677AABBCCDD"; // a different board answers
+        QVERIFY(waitUntil([&] { return errors.size() == 2; }, 5000));
+        QVERIFY(errors.last().first().toString().contains(QStringLiteral("不是掉线前的关节")));
+        spin(200);
+        QCOMPARE(opens, 2); // no further attempts
+        QVERIFY(!session.isOpen());
     }
 
 #ifdef Q_OS_UNIX

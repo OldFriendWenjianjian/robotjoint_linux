@@ -2,10 +2,11 @@
 #include "joint_motion.h"
 #include "calibration_store.h"
 #include "parameter_store.h"
-#include "position_store.h"
+#include "position_store.h" /* position_flash_idle */
 #include "joint_position_control.h"
 #include "joint_arm.h"
 #include "arm_store.h"
+#include "if_speed.h"
 #include <string.h>
 
 #include "mt6816.h"
@@ -185,9 +186,15 @@ typedef struct
     (MOTOR_PWM_ON_OFFSET_SETTLE_SAMPLES + \
      MOTOR_PWM_ON_OFFSET_SAMPLES + MOTOR_CURRENT_FILTER_PRIME_SAMPLES)
 /* V02 sense range is about +/-66 A (1.65 V / 25 mV/A) and the hardware
- * comparator (2.905 V) trips near 50 A. The firmware caps Iq at 2 A, so a
- * 15 A software trip stays far below both and catches gross faults early. */
-#define MOTOR_SOFT_CURRENT_LIMIT_MA        15000
+ * comparator (2.905 V) trips near 50 A. Every mode caps the current at the
+ * motor's ceiling, 21 A (UE6815) or 40 A (UE9017): the software trip sits
+ * 5 A above that, below both, and catches gross faults early. */
+#define MOTOR_SOFT_CURRENT_LIMIT_MA        (MOTOR_UE6815_CURRENT_MAX_MA + 5000)
+#define MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA (MOTOR_UE9017_CURRENT_MAX_MA + 5000)
+/* Modes that never use the ceiling (voltage open loop, direction probe)
+ * keep the earlier, lower trip. */
+#define MOTOR_AUX_SOFT_CURRENT_LIMIT_MA        20000
+#define MOTOR_UE9017_AUX_SOFT_CURRENT_LIMIT_MA 30000
 #define MOTOR_STARTUP_SOFT_CURRENT_LIMIT_MA 12000
 #define MOTOR_OPEN_LOOP_CURRENT_RAMP_DIVIDER 2U
 #define MOTOR_ADC_OFFSET_MIN_MV            1500U
@@ -253,8 +260,12 @@ typedef struct
 #error "Encoder tracking limit must exceed the commanded speed limit"
 #endif
 
-#if MOTOR_CURRENT_CONFIG_MAX_MA >= MOTOR_SOFT_CURRENT_LIMIT_MA
-#error "Speed-current limit must remain below software overcurrent"
+#if MOTOR_UE6815_CURRENT_MAX_MA >= MOTOR_SOFT_CURRENT_LIMIT_MA || \
+    MOTOR_UE9017_CURRENT_MAX_MA >= MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA
+#error "Motor current ceilings must remain below software overcurrent"
+#endif
+#if MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA >= 50000
+#error "Software overcurrent must trip before the ~50 A hardware comparator"
 #endif
 
 #if (MOTOR_PWM_FREQUENCY_HZ % MOTOR_ENCODER_SAMPLE_RATE_HZ) != 0U
@@ -388,7 +399,7 @@ static volatile uint16_t g_position_reached_ms;
 static volatile bool g_position_holding;
 static int16_t g_position_reached_minimum, g_position_reached_maximum;
 static uint16_t g_stall_ms, g_overspeed_ms, g_thermal_ms;
-static int32_t g_current_q_reference_filtered_q16;
+static int32_t g_current_q_reference_filtered_q12; /* mA * 4096: +-524 A fits int32 */
 static bool g_sampling_voltage_saturated;
 
 static volatile uint32_t g_phase_accumulator;
@@ -397,6 +408,12 @@ static volatile uint16_t g_open_loop_modulation;
 static volatile int32_t g_open_loop_current_d_ma;
 static int32_t g_open_loop_current_d_ramped_ma;
 static uint8_t g_open_loop_current_ramp_divider;
+/* IFSPEED (if_speed.h): target and ramped field speed, motor shaft. */
+static volatile int32_t g_if_target_mrpm;
+static volatile int32_t g_if_speed_mrpm;
+static uint16_t g_if_align_ms;
+static uint16_t g_if_slip_count;
+static bool g_if_enable_request; /* the enable in progress needs no encoder */
 static volatile motor_mode_t g_control_mode;
 static volatile bool g_enable_request;
 static volatile uint32_t g_fault_flags;
@@ -595,17 +612,11 @@ static volatile uint32_t g_speed_feedback_last_tick;
 
 static volatile uint16_t g_encoder_zero_angle;
 static volatile int64_t g_position_counts;
-static position_store_t g_position_store;
+/* No power-loss memory (2026-12-14): every power-up starts the coordinates
+ * at 0. PVD only stops the bridge when VDD dips. */
 static volatile bool g_position_valid, g_position_power_lost;
-static volatile bool g_position_io_active;
-static bool g_position_restore_pending, g_position_restored;
-static volatile uint32_t g_position_memory_ms;
-static uint32_t g_position_stable_since, g_position_retry_after;
-static int64_t g_position_stable_anchor;
-static uint32_t g_position_memory_status; /* 0 pending, 1 saved, 2 changed, 3 I/O error, 4 invalid */
-static void initialize_position_memory(void);
-static void service_position_memory(void);
-static bool save_position_memory(bool dirty);
+static void initialize_power_loss_detector(void);
+static void service_position(void);
 static volatile int32_t g_target_position_counts;
 static volatile int64_t g_position_error_counts;
 static volatile int32_t g_position_speed_reference_mrpm;
@@ -627,6 +638,7 @@ static uint32_t g_arm_save_retry_ms;
 static void arm_brake_begin(bool static_short);
 static void initialize_arm_store(void);
 static void arm_motor_profile(arm_motor_t *m);
+static void refresh_arm_current(void);
 static void service_arm_store(void);
 static volatile int32_t g_speed_phase_advance_mdeg;
 static volatile uint16_t g_speed_field_command_permille;
@@ -2542,7 +2554,7 @@ static void reset_current_pi_state(void)
 {
     g_current_d_integrator_q20_permille = 0;
     g_current_q_integrator_q20_permille = 0;
-    g_current_q_reference_filtered_q16 = 0;
+    g_current_q_reference_filtered_q12 = 0;
     g_sampling_voltage_saturated = false;
     g_sampling_voltage_scale_q15 = 32768U;
     g_voltage_d_permille = 0;
@@ -2599,11 +2611,11 @@ static void reset_speed_controller(void)
 static void update_current_dq(uint16_t angle_u16)
 {
     int32_t current_alpha = clamp_i32(g_current_control_u_ma,
-                                      -MOTOR_SOFT_CURRENT_LIMIT_MA * 2,
-                                      MOTOR_SOFT_CURRENT_LIMIT_MA * 2);
+                                      -MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA * 2,
+                                      MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA * 2);
     int32_t current_v = clamp_i32(g_current_control_v_ma,
-                                  -MOTOR_SOFT_CURRENT_LIMIT_MA * 2,
-                                  MOTOR_SOFT_CURRENT_LIMIT_MA * 2);
+                                  -MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA * 2,
+                                  MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA * 2);
     int32_t current_w = -current_alpha - current_v;
     joint_phase_from_bridge(&current_alpha, &current_v, &current_w);
     int32_t current_beta = multiply_q15(
@@ -2653,11 +2665,12 @@ static void update_current_controller(uint16_t measurement_angle_u16,
      * use 0.2 ms here while retaining the inner PI and current limits. */
     int32_t reference_filter_divisor =
         fast_outer_mode() ? 4 : 32;
-    g_current_q_reference_filtered_q16 +=
-        ((g_current_q_reference_ma * 65536) - g_current_q_reference_filtered_q16) /
-        reference_filter_divisor;
+    /* int64: the step of a full reversal does not fit int32 at every ceiling. */
+    g_current_q_reference_filtered_q12 += (int32_t)(
+        (((int64_t)g_current_q_reference_ma * 4096) - g_current_q_reference_filtered_q12) /
+        reference_filter_divisor);
     int32_t error_d = g_current_d_reference_ma - g_current_d_ma;
-    int32_t error_q = g_current_q_reference_filtered_q16 / 65536 - g_current_q_ma;
+    int32_t error_q = g_current_q_reference_filtered_q12 / 4096 - g_current_q_ma;
     int32_t kp = g_current_kp_q20_permille_per_ma;
     int32_t ki = g_current_ki_q20_permille_per_ma_sample;
     /* Commissioning candidate: 600 Hz inner current bandwidth in position
@@ -3272,10 +3285,23 @@ static void update_current_measurement(
     if (control_peak_ma > window->current_control_peak_ma) {
         window->current_control_peak_ma = control_peak_ma;
     }
-    uint32_t current_limit_ma =
-        (g_control_mode == MOTOR_MODE_OPEN_LOOP_CURRENT) ?
-        MOTOR_STARTUP_SOFT_CURRENT_LIMIT_MA :
-        MOTOR_SOFT_CURRENT_LIMIT_MA;
+    bool ue9017 = motor_type_is_ue9017(g_motor_profile->type);
+    uint32_t current_limit_ma;
+    switch (g_control_mode) {
+    case MOTOR_MODE_OPEN_LOOP_CURRENT:
+        current_limit_ma = MOTOR_STARTUP_SOFT_CURRENT_LIMIT_MA;
+        break;
+    case MOTOR_MODE_SPEED_CLOSED_LOOP:
+    case MOTOR_MODE_POSITION_CLOSED_LOOP:
+    case MOTOR_MODE_ARM:
+    case MOTOR_MODE_IF_SPEED:
+        /* Current-regulated up to the motor's ceiling. */
+        current_limit_ma = ue9017 ? MOTOR_UE9017_SOFT_CURRENT_LIMIT_MA : MOTOR_SOFT_CURRENT_LIMIT_MA;
+        break;
+    default:
+        current_limit_ma = ue9017 ? MOTOR_UE9017_AUX_SOFT_CURRENT_LIMIT_MA : MOTOR_AUX_SOFT_CURRENT_LIMIT_MA;
+        break;
+    }
 
     if (!bridge_active()) {
         g_current_trip_samples = 0U;
@@ -3358,7 +3384,7 @@ static void process_encoder_capture(const motor_encoder_capture_t *capture)
             ++g_encoder_invalid_samples;
         }
         if (g_encoder_invalid_samples >= 5U) { g_calibration_verified = false; }
-        if (g_enable_request &&
+        if (g_enable_request && g_control_mode != MOTOR_MODE_IF_SPEED &&
             (g_encoder_invalid_samples >= MOTOR_ENCODER_FAULT_SAMPLES)) {
             trip_from_irq(MOTOR_FAULT_ENCODER);
         }
@@ -3435,7 +3461,7 @@ static void process_encoder_capture(const motor_encoder_capture_t *capture)
         if (g_encoder_invalid_samples < 0xFFU) {
             ++g_encoder_invalid_samples;
         }
-        if (g_enable_request &&
+        if (g_enable_request && g_control_mode != MOTOR_MODE_IF_SPEED &&
             (g_encoder_invalid_samples >= MOTOR_ENCODER_FAULT_SAMPLES)) {
             trip_from_irq(MOTOR_FAULT_ENCODER);
         }
@@ -3560,10 +3586,14 @@ static void update_arm_controller(void)
     } else {
         joint_arm_step(&g_arm, &in, &out);
         if (out.fault) { trip_from_irq(out.fault); return; }
+        /* A spent peak budget holds the arm to ICC, as in SPEED. */
+        float budget = (float)motor_current_budget_limit(&g_current_config, &g_current_budget) / 1000.0f;
+        if (out.iq > budget) { out.iq = budget; }
+        if (out.iq < -budget) { out.iq = -budget; }
     }
     g_current_q_reference_ma = (int32_t)(out.iq * 1000.0f);
     g_current_d_reference_ma = (int32_t)(out.id * 1000.0f);
-    g_speed_current_limit_ma = g_arm.live.cur;
+    g_speed_current_limit_ma = (uint16_t)(joint_arm_current_limit(&g_arm) * 1000.0f + 0.5f);
     g_speed_outer_saturated = false;
     g_speed_current_limited = false;
     g_position_holding = false;
@@ -4098,7 +4128,9 @@ static void update_control_output(uint32_t current_sample_cycle)
         reset_current_controller();
         g_phase_accumulator += g_phase_increment;
         update_pwm_duty(g_phase_accumulator, g_open_loop_modulation);
-    } else if (g_control_mode == MOTOR_MODE_OPEN_LOOP_CURRENT) {
+    } else if (g_control_mode == MOTOR_MODE_OPEN_LOOP_CURRENT ||
+               g_control_mode == MOTOR_MODE_IF_SPEED) {
+        /* IFSPEED turns the same vector; its speed is set in the 1 ms tick. */
         if (++g_open_loop_current_ramp_divider >=
             MOTOR_OPEN_LOOP_CURRENT_RAMP_DIVIDER) {
             g_open_loop_current_ramp_divider = 0U;
@@ -4394,7 +4426,7 @@ void motor_control_init(void)
     }
     initialize_saved_parameters();
     initialize_arm_store();
-    initialize_position_memory();
+    initialize_power_loss_detector();
 }
 
 bool motor_control_select_motor(motor_type_t motor_type)
@@ -4467,20 +4499,19 @@ bool motor_control_select_motor(motor_type_t motor_type)
     set_neutral_pwm();
     g_motor_confirmed = true;
     /* Switching profiles must not replenish a spent thermal/peak budget. */
-    g_current_config = (motor_current_config_t)MOTOR_CURRENT_CONFIG_DEFAULT;
+    g_current_config = motor_default_current_config(motor_type);
     g_current_budget.cool_ms = 0U;
     critical_exit(primask);
     refresh_saved_calibration();
     restore_selected_parameters();
-    if (changed_motor) { initialize_position_memory(); }
     arm_motor_t arm_motor;
     arm_motor_profile(&arm_motor);
     primask = critical_enter();
     joint_arm_set_motor(&g_arm, &arm_motor);
     /* Same motor again: the coordinates go on, and so does the arm zero (a
      * ZEROPOS this session already dropped it, the calibration after it set
-     * it again). Only a new motor starts the position memory over. */
-    if (changed_motor) { joint_arm_restore_zero(&g_arm, !g_position_restore_pending && g_position_restored); }
+     * it again). A new motor starts the coordinates over at 0. */
+    if (changed_motor) { joint_arm_restore_zero(&g_arm, false); }
     critical_exit(primask);
     g_profile_restore_pending=g_profile_boot_enabled && g_saved_calibration_state==1U;
     return true;
@@ -4533,6 +4564,54 @@ void motor_control_set_open_loop_phase(uint16_t phase_u16)
     uint32_t primask = critical_enter();
     g_phase_accumulator = (uint32_t)phase_u16 << 16;
     critical_exit(primask);
+}
+
+bool motor_control_ready_to_start_without_encoder(void)
+{
+    return g_motor_confirmed && g_pb10_protection_armed &&
+           g_current_offsets_ready &&
+           (g_adc_offset_drift_samples < MOTOR_ADC_OFFSET_DRIFT_BLOCK_SAMPLES) &&
+           g_vdda_valid && g_vref_stable && power_monitor_ready() &&
+           motor_control_fault_is_clear();
+}
+
+bool motor_control_start_if_speed(int32_t target_mrpm)
+{
+    if (g_enable_request || g_arm_brake || target_mrpm == 0) { return false; }
+    /* The vector uses the continuous setting (at most the motor's ceiling). */
+    int32_t current_ma = g_current_config.continuous_ma;
+    int32_t ceiling_ma = motor_type_current_max_ma(g_motor_profile->type);
+    if (current_ma > ceiling_ma) { current_ma = ceiling_ma; }
+    uint32_t primask = critical_enter();
+    g_direction_probe_current_ma = 0;
+    g_open_loop_current_d_ma = current_ma;
+    g_open_loop_current_d_ramped_ma = 0;
+    g_open_loop_current_ramp_divider = 0U;
+    g_phase_accumulator = 0U;
+    g_phase_increment = 0U;
+    g_if_target_mrpm = target_mrpm;
+    g_if_speed_mrpm = 0;
+    g_if_align_ms = 0U;
+    g_if_slip_count = 0U;
+    g_control_mode = MOTOR_MODE_IF_SPEED;
+    reset_current_controller();
+    critical_exit(primask);
+    g_if_enable_request = true;
+    bool started = motor_control_set_enable(true);
+    g_if_enable_request = false;
+    if (!started) {
+        primask = critical_enter();
+        if (!g_enable_request) { g_control_mode = MOTOR_MODE_DISABLED; }
+        critical_exit(primask);
+    }
+    return started;
+}
+
+bool motor_control_set_if_speed_target(int32_t target_mrpm)
+{
+    if (g_control_mode != MOTOR_MODE_IF_SPEED || !g_enable_request) { return false; }
+    g_if_target_mrpm = target_mrpm;
+    return true;
 }
 
 bool motor_control_configure_encoder(uint16_t zero_raw_angle)
@@ -4715,6 +4794,18 @@ int motor_control_arm_request(arm_request_t request, int32_t target_mdeg)
     uint32_t primask = critical_enter();
     joint_arm_observe(&g_arm, g_position_counts, arm_omega_now());
     int result = joint_arm_request(&g_arm, request, target_mdeg);
+    /* The arm hangs down only with the bridge off: from a running SPEED or
+     * POSITION it may stand anywhere, so the stored zero stays. */
+    if (g_enable_request || g_arm_brake) { g_arm.cal_from_rest = false; }
+    critical_exit(primask);
+    return result;
+}
+
+int motor_control_arm_swing(int32_t a_mdeg, int32_t b_mdeg)
+{
+    uint32_t primask = critical_enter();
+    joint_arm_observe(&g_arm, g_position_counts, arm_omega_now());
+    int result = joint_arm_swing(&g_arm, a_mdeg, b_mdeg);
     critical_exit(primask);
     return result;
 }
@@ -4722,7 +4813,7 @@ int motor_control_arm_request(arm_request_t request, int32_t target_mdeg)
 void motor_control_arm_cancel(void)
 {
     uint32_t primask = critical_enter();
-    if (!g_arm.running) { g_arm.request = ARM_REQ_NONE; }
+    if (!g_arm.running) { g_arm.request = ARM_REQ_NONE; g_arm.cal_from_rest = false; }
     critical_exit(primask);
 }
 
@@ -4772,6 +4863,13 @@ void motor_control_arm_report(arm_report_t *report)
     critical_exit(primask);
 }
 
+void motor_control_arm_backlash_report(arm_bl_report_t *report)
+{
+    uint32_t primask = critical_enter();
+    joint_arm_backlash_report(&g_arm, report);
+    critical_exit(primask);
+}
+
 bool motor_control_arm_log(unsigned index, arm_log_t *entry, unsigned *count)
 {
     uint32_t primask = critical_enter();
@@ -4785,12 +4883,27 @@ bool motor_control_arm_log(unsigned index, arm_log_t *entry, unsigned *count)
     return ok;
 }
 
+/* The arm obeys ICC/ICP like every mode: its limit is what the setting
+ * allows with a fresh peak budget (ICP with a peak time, else ICC); the live
+ * budget then holds it to ICC once the peak time is spent. */
+static float arm_current_max(void)
+{
+    motor_current_budget_t fresh = {0U, 0U};
+    return (float)motor_current_budget_limit(&g_current_config, &fresh) / 1000.0f;
+}
+
+static void refresh_arm_current(void) { joint_arm_set_current_max(&g_arm, arm_current_max()); }
+
 static void arm_motor_profile(arm_motor_t *m)
 {
     bool ue9017 = motor_type_is_ue9017(g_motor_profile->type);
     m->kt_motor = (ue9017 ? 0.16f : 0.15f) / 1.41421356f;
     m->r_phase = ue9017 ? 0.1845f : 0.55f;
-    m->rotor_j = ue9017 ? 1.2e-4f : 2.9e-5f;
+    m->rotor_j = ue9017 ? 1.02e-4f : 2.9e-5f;  /* datasheets: 1.02 and 0.29 kg cm^2 */
+    /* ICC/ICP, at most the motor's ceiling (UE9017 36 Arms, held to 40 A by
+     * the board; UE6815 15 Arms = 21 A). Above the rated 17 A / 7 A it
+     * heats: short runs. */
+    m->i_max = arm_current_max();
     m->gear = g_motor_profile->gear_ratio;
     m->type = (uint8_t)g_motor_profile->type;
 }
@@ -4890,18 +5003,17 @@ bool motor_control_set_position_max_speed(uint16_t rpm)
 bool motor_control_zero_position(void)
 {
     uint32_t primask = critical_enter();
-    bool valid = !g_enable_request && !(TIM1->BDTR & TIM_BDTR_MOE) &&
+    bool valid = g_motor_confirmed && !g_enable_request && !(TIM1->BDTR & TIM_BDTR_MOE) &&
         !g_position_limits_enabled && g_encoder_valid && absolute_i32(g_speed_mrpm) < 1000;
     if (valid) {
         g_position_counts = 0; g_target_position_counts = 0; g_position_error_counts = 0;
-        g_position_valid = true; g_position_restore_pending = false; g_position_restored = false;
+        g_position_valid = true;
         joint_arm_invalidate_zero(&g_arm);
         reset_encoder_velocity_filter();
         reset_speed_measurement_filter();
     }
     critical_exit(primask);
-    /* ZERO acknowledges the new persistent origin only after readback. */
-    return valid && save_position_memory(false);
+    return valid;
 }
 
 bool motor_control_rezero_holding_position(void)
@@ -4909,11 +5021,10 @@ bool motor_control_rezero_holding_position(void)
     /* CiA 402 homing (methods 35/37) while the position loop holds still:
      * position, target and the speed-measurement history shift together,
      * so the loop error and the measured speed stay continuous and the
-     * bridge stays on. The run is already marked DIRTY in flash; the
-     * stopped-and-stable checkpoint stores the new origin like any move. */
+     * bridge stays on. */
     uint32_t primask = critical_enter();
     bool valid = g_enable_request && g_control_mode == MOTOR_MODE_POSITION_CLOSED_LOOP &&
-        g_position_valid && !g_position_restore_pending && !g_position_limits_enabled &&
+        g_position_valid && !g_position_limits_enabled &&
         g_encoder_valid && absolute_i32(g_speed_mrpm) < 1000 &&
         g_fault_flags == MOTOR_FAULT_NONE;
     if (valid) {
@@ -4923,7 +5034,6 @@ bool motor_control_rezero_holding_position(void)
         }
         g_position_counts = 0;
         g_target_position_counts = (int32_t)((int64_t)g_target_position_counts - shift);
-        g_position_restored = false;
         joint_arm_invalidate_zero(&g_arm);
     }
     critical_exit(primask);
@@ -5007,6 +5117,14 @@ void motor_control_get_position_hold_config(motor_position_hold_config_t *config
     critical_exit(primask);
 }
 
+void motor_control_get_default_current_config(motor_current_config_t *config)
+{
+    if (!config) { return; }
+    uint32_t primask = critical_enter();
+    *config = motor_default_current_config(g_motor_profile->type);
+    critical_exit(primask);
+}
+
 void motor_control_get_default_position_hold_config(motor_position_hold_config_t *config)
 {
     if (!config) { return; }
@@ -5032,7 +5150,8 @@ static parameter_data_t current_parameters(void)
     calibration_board_uid(d.uid);
     uint32_t primask=critical_enter();
     d.motor=(uint16_t)g_motor_profile->type;
-    d.flags=(g_performance_mode?1U:0U)|(g_position_limits_enabled?2U:0U)|(g_profile_boot_enabled?4U:0U);
+    d.flags=(g_performance_mode?1U:0U)|(g_position_limits_enabled?2U:0U)|(g_profile_boot_enabled?4U:0U)|
+        PARAMETER_FLAG_FULL_CURRENT;
     d.loops=g_loop_config; d.current=g_current_config;
     d.hold=g_position_hold_config;
     d.position_speed=g_position_max_speed_rpm;
@@ -5063,7 +5182,15 @@ static void apply_parameters(const parameter_data_t *d)
     g_profile_boot_enabled=(d->flags&4U)!=0;
     g_loop_config=d->loops; g_current_config=d->current;
     g_position_hold_config=motor_position_hold_config_valid(&d->hold)?d->hold:
-        (motor_position_hold_config_t)MOTOR_POSITION_HOLD_UE9017;
+        motor_default_position_hold((motor_type_t)d->motor);
+    if (!(d->flags&PARAMETER_FLAG_FULL_CURRENT)) {
+        /* Saved before the defaults became the motor's ceiling (when ICC/ICP
+         * stopped at 4 A and the hold at HCUR): those were the old limits,
+         * not a choice. Saved again, the values stay as they are. */
+        g_current_config=motor_default_current_config((motor_type_t)d->motor);
+        g_position_hold_config.current_ma=motor_default_position_hold((motor_type_t)d->motor).current_ma;
+    }
+    refresh_arm_current();
     g_performance_mode=(d->flags&1U)!=0;
     g_position_limits_enabled=(d->flags&2U)!=0;
     g_position_max_speed_rpm=d->position_speed;
@@ -5153,10 +5280,10 @@ bool motor_control_load_parameters(void)
 bool motor_control_default_parameters(void)
 {
     parameter_data_t d=current_parameters();
-    d.flags=g_profile_boot_enabled?4U:0U;
+    d.flags=(g_profile_boot_enabled?4U:0U)|PARAMETER_FLAG_FULL_CURRENT;
     d.loops=(motor_loop_config_t)MOTOR_LOOP_CONFIG_DEFAULT;
     d.hold=motor_default_position_hold((motor_type_t)d.motor);
-    d.current=(motor_current_config_t)MOTOR_CURRENT_CONFIG_DEFAULT;
+    d.current=motor_default_current_config((motor_type_t)d.motor);
     d.position_speed=motor_default_position_speed((motor_type_t)d.motor);
     d.voltage_limit=MOTOR_VOLTAGE_LIMIT_DEFAULT_PERMILLE;
     d.start_modulation=MOTOR_SPEED_START_MOD_DEFAULT_PERMILLE;
@@ -5171,12 +5298,14 @@ bool motor_control_default_parameters(void)
 bool motor_control_set_current_config(const motor_current_config_t *config)
 {
     uint32_t primask = critical_enter();
-    bool ok = motor_current_config_valid(config) && configuration_stopped();
+    bool ok = motor_current_config_fits(config, motor_type_current_max_ma(g_motor_profile->type)) &&
+        configuration_stopped();
     if (ok) {
         g_current_config = *config;
         /* Changing settings cannot reset peak use or bypass the recovery wait. */
         g_current_budget.cool_ms = 0U;
         reset_speed_controller();
+        refresh_arm_current();
     }
     critical_exit(primask);
     return ok;
@@ -5315,24 +5444,23 @@ bool motor_control_set_voltage_limit(uint16_t limit_permille)
 
 bool motor_control_set_enable(bool enable)
 {
-    /* The persisted DIRTY marker prevents an old checkpoint from being
-     * accepted after an interrupted run. Flash writes precede PWM enable. */
-    /* A braking arm keeps the bridge on, so the DIRTY marker cannot be written
-     * again; the run that started the brake already left one. */
-    bool already_dirty = g_arm_brake && g_position_store.valid &&
-        (g_position_store.latest.flags & POSITION_FLAG_DIRTY);
-    if (enable && !g_enable_request && (!motor_control_ready_to_start() ||
-        !g_position_valid || g_position_power_lost ||
-        (!already_dirty && !save_position_memory(true)))) { return false; }
+    /* IFSPEED runs without the encoder: no valid position is needed. */
+    bool encoder_free = enable && g_if_enable_request;
+    if (enable && !g_enable_request && (encoder_free ?
+        !motor_control_ready_to_start_without_encoder() :
+        (!motor_control_ready_to_start() || !g_position_valid || g_position_power_lost))) {
+        return false;
+    }
     uint32_t primask = critical_enter();
-    bool ready = g_position_valid && !g_position_restore_pending && !g_position_power_lost &&
+    bool ready = (encoder_free ||
+                  (g_position_valid && !g_position_power_lost &&
+                   (g_encoder_valid_samples >= MOTOR_ENCODER_START_VALID_SAMPLES))) &&
                  g_motor_confirmed && g_current_offsets_ready &&
                  g_pb10_protection_armed &&
                  (g_adc_offset_drift_samples <
                   MOTOR_ADC_OFFSET_DRIFT_BLOCK_SAMPLES) &&
                  g_vdda_valid &&
                  g_vref_stable &&
-                 (g_encoder_valid_samples >= MOTOR_ENCODER_START_VALID_SAMPLES) &&
                  ((GPIOB->IDR & MOTOR_FAULT_PIN) != 0U) &&
                  (g_fault_flags == MOTOR_FAULT_NONE) &&
                  power_monitor_ready();
@@ -5431,7 +5559,7 @@ bool motor_control_set_enable(bool enable)
 
 bool motor_control_ready_to_start(void)
 {
-    return g_position_valid && !g_position_restore_pending && !g_position_power_lost &&
+    return g_position_valid && !g_position_power_lost &&
            g_motor_confirmed && g_pb10_protection_armed &&
            g_current_offsets_ready &&
            (g_adc_offset_drift_samples <
@@ -5464,6 +5592,49 @@ void motor_control_latch_calibration_fault(uint32_t reason)
     critical_exit(primask);
 }
 
+/* A COMM trip only means the host stopped talking: trip_from_irq() already
+ * turned the bridge off, dropped the enable request and the loops' state, and
+ * the snapshot holds nothing but this event. The sensors, ADC offsets, motor
+ * selection and calibration were never touched, so they stay. What a fresh
+ * boot would have is restored here: no fault, no snapshot, an expired host
+ * heartbeat with the default timeout, zeroed monitor counters and idle
+ * controllers. The trip cleared the calibration check; as at boot, a saved
+ * calibration (PROFILE=1) is restored, replacing any unsaved zero found this
+ * session; without one the next start runs the direction check. The current
+ * budget is not refilled:
+ * it measures real use, and STOP / START never replenished it either. */
+bool motor_control_clear_comm_fault(void)
+{
+    uint32_t primask = critical_enter();
+    bool ok = g_fault_flags == MOTOR_FAULT_COMMUNICATION && !g_enable_request && !g_arm_brake &&
+        g_control_mode == MOTOR_MODE_DISABLED && (TIM1->BDTR & TIM_BDTR_MOE) == 0U &&
+        (TIM1->SR & TIM_SR_BIF) == 0U && (GPIOB->IDR & MOTOR_FAULT_PIN) != 0U;
+    if (ok) {
+        if (g_arm.running || g_arm.request != ARM_REQ_NONE) { joint_arm_leave(&g_arm, true); }
+        g_target_speed_mrpm = 0;
+        g_ramped_target_speed_mrpm = 0;
+        g_target_position_counts = 0;
+        g_position_error_counts = 0;
+        g_position_speed_reference_mrpm = 0;
+        g_direction_probe_current_ma = 0;
+        g_open_loop_current_d_ramped_ma = 0;
+        g_open_loop_current_ramp_divider = 0U;
+        g_current_trip_samples = 0U;
+        reset_speed_controller();
+        g_host_age_ms = MOTOR_HOST_TIMEOUT_MS;
+        g_host_timeout_ms = MOTOR_HOST_TIMEOUT_MS;
+        g_stall_ms = g_overspeed_ms = g_thermal_ms = 0;
+        g_calibration_verified = false;
+        /* As after a reset: a saved calibration (PROFILE=1) comes back, so a
+         * heavy load need not pass the start-up calibration again. */
+        g_profile_restore_pending = g_profile_boot_enabled && g_saved_calibration_state == 1U;
+        g_fault_snapshot = (joint_fault_snapshot_t){0};
+        g_fault_flags = MOTOR_FAULT_NONE;
+    }
+    critical_exit(primask);
+    return ok;
+}
+
 static void service_saved_profile(void)
 {
     if (g_profile_restore_pending && configuration_stopped() && g_current_offsets_ready &&
@@ -5473,27 +5644,8 @@ static void service_saved_profile(void)
     }
 }
 
-static position_record_t position_snapshot(bool dirty)
+static void initialize_power_loss_detector(void)
 {
-    position_record_t r={0};
-    uint32_t primask=critical_enter();
-    r.counts=g_position_counts; r.raw=g_encoder_raw_angle;
-    r.motor=(uint8_t)g_motor_profile->type; r.direction=MOTOR_ENCODER_DIRECTION;
-    critical_exit(primask);
-    calibration_board_uid(r.uid); r.flags=dirty?POSITION_FLAG_DIRTY:0U;
-    return r;
-}
-static uint64_t position_distance(int64_t a, int64_t b)
-{ return a>=b?(uint64_t)a-(uint64_t)b:(uint64_t)b-(uint64_t)a; }
-static void initialize_position_memory(void)
-{
-    /* Storage is independent of configuration/calibration and host settings. */
-    g_position_io_active=true; __DMB();
-    position_store_scan(&g_position_store,position_flash_io());
-    g_position_valid=false; g_position_restore_pending=true; g_position_restored=false;
-    g_position_memory_status=0U; g_position_stable_since=g_position_memory_ms;
-    g_position_retry_after=g_position_memory_ms;
-    __DMB(); g_position_io_active=false;
     RCC->APB1ENR1|=RCC_APB1ENR1_PWREN;
     (void)RCC->APB1ENR1;
     PWR->CR2=(PWR->CR2 & ~PWR_CR2_PLS)|PWR_CR2_PLS_LEV6|PWR_CR2_PVDE;
@@ -5501,81 +5653,20 @@ static void initialize_position_memory(void)
     EXTI->FTSR1&=~EXTI_FTSR1_FT16;
     EXTI->PR1=EXTI_PR1_PIF16;
     EXTI->IMR1|=EXTI_IMR1_IM16;
-    /* Same priority as the ADC: never interrupt a 64-bit position update. */
     NVIC_SetPriority(PVD_PVM_IRQn,1U);
     NVIC_EnableIRQ(PVD_PVM_IRQn);
 }
-static bool save_position_memory(bool dirty)
+static void service_position(void)
 {
-    if (g_position_power_lost || !g_position_valid || !g_motor_confirmed ||
-        !g_encoder_valid || !g_encoder_tracking_valid ||
-        g_enable_request || (TIM1->BDTR & TIM_BDTR_MOE) ||
-        !g_vdda_valid || g_vdda_mv<3000U || !calibration_flash_supported()) { return false; }
-    g_position_io_active=true; __DMB();
-    if (g_position_power_lost) { g_position_io_active=false; return false; }
-    if (!position_store_prepare(&g_position_store)) {
-        g_position_memory_status=3U; __DMB(); g_position_io_active=false; return false;
-    }
-    position_record_t r=position_snapshot(dirty);
-    bool ok=position_store_append(&g_position_store,&r);
-    __DMB(); g_position_io_active=false;
-    g_position_memory_status=ok?(dirty?2U:1U):3U;
-    g_position_retry_after=g_position_memory_ms+(ok?0U:1000U);
-    return ok;
-}
-static void service_position_memory(void)
-{
-    if (g_position_power_lost || !g_motor_confirmed || !g_encoder_valid ||
+    /* The coordinates count from where the encoder first read after power-up
+     * (0 there); they become usable once the motor is confirmed. */
+    if (g_position_valid || g_position_power_lost || !g_motor_confirmed || !g_encoder_valid ||
         g_encoder_valid_samples<MOTOR_ENCODER_START_VALID_SAMPLES) { return; }
     uint32_t primask=critical_enter();
-    int64_t position=g_position_counts;
-    uint16_t raw=g_encoder_raw_angle;
+    g_position_valid=true;
+    /* The stored arm zero belongs to the coordinates of an earlier power-up. */
+    joint_arm_restore_zero(&g_arm, false);
     critical_exit(primask);
-    if (g_position_restore_pending) {
-        int64_t restored=position;
-        uint32_t uid[3]; calibration_board_uid(uid);
-        bool valid=!g_position_store.present || (g_position_store.valid &&
-            position_store_restore(&g_position_store.latest,uid,
-                (uint8_t)g_motor_profile->type,MOTOR_ENCODER_DIRECTION,raw,&restored));
-        primask=critical_enter();
-        if (valid) {
-            /* Account for encoder samples between the foreground snapshot
-             * and this critical section without resetting live movement. */
-            int64_t drift=position_distance(g_position_counts,position)<=16384U?
-                (g_position_counts>=position?(int64_t)position_distance(g_position_counts,position):
-                    -(int64_t)position_distance(g_position_counts,position)):16385;
-            g_position_counts=restored;
-            if (drift>=-16384 && drift<=16384) {
-                g_position_counts=accumulate_position_counts(restored,(int32_t)drift*MOTOR_ENCODER_DIRECTION);
-            } else { valid=false; }
-            reset_encoder_velocity_filter(); reset_speed_measurement_filter();
-        }
-        g_position_valid=valid; g_position_restore_pending=false;
-        g_position_restored=valid && g_position_store.present;
-        joint_arm_restore_zero(&g_arm, g_position_restored);
-        g_position_memory_status=valid?(g_position_store.present?1U:2U):4U;
-        g_position_stable_anchor=g_position_counts;
-        g_position_stable_since=g_position_memory_ms;
-        critical_exit(primask);
-        return;
-    }
-    if (!g_position_valid || g_enable_request || (TIM1->BDTR & TIM_BDTR_MOE)) { return; }
-    /* At most one DIRTY marker per movement, including manual shaft turns.
-     * No periodic writes while rotating; no erase in the power-loss ISR. */
-    if (g_position_store.valid && !g_position_store.latest.flags &&
-        position_distance(position,g_position_store.latest.counts)>=64 &&
-        (int32_t)(g_position_memory_ms-g_position_retry_after)>=0) {
-        if (!save_position_memory(true)) { g_position_memory_status=3U; }
-    }
-    if (position_distance(position,g_position_stable_anchor)>2 || absolute_i32(g_speed_mrpm)>=1000) {
-        g_position_stable_anchor=position; g_position_stable_since=g_position_memory_ms; return;
-    }
-    bool changed=!g_position_store.valid || g_position_store.latest.flags ||
-        position_distance(position,g_position_store.latest.counts)>2;
-    if (changed && g_position_memory_ms-g_position_stable_since>=500U &&
-        (int32_t)(g_position_memory_ms-g_position_retry_after)>=0) {
-        (void)save_position_memory(false);
-    }
 }
 void PVD_PVM_IRQHandler(void)
 {
@@ -5585,27 +5676,10 @@ void PVD_PVM_IRQHandler(void)
     TIM1->BDTR&=~TIM_BDTR_MOE;
     g_enable_request=false; g_position_power_lost=true;
     /* Once VDD has dipped, only reset may re-arm the motor. The host and
-     * reconnect paths cannot restart it. Supply hold-up is a board-level
-     * acceptance requirement, not established by CRC/readback. */
-    uint32_t primask=critical_enter();
-    bool fresh=g_encoder_valid && g_encoder_tracking_valid &&
-        g_encoder_control_ticks-g_encoder_last_sample_tick<20U;
-    if (g_position_valid && fresh && !g_position_io_active && !g_position_store.busy && position_flash_idle() &&
-        g_position_store.next<POSITION_RECORDS_PER_PAGE) {
-        position_record_t r=position_snapshot(false);
-        /* A clean nearby checkpoint plus the absolute sensor already
-         * preserves this coordinate. Avoid risking it with a redundant write. */
-        if (!(g_position_store.valid && !g_position_store.latest.flags &&
-              position_distance(r.counts,g_position_store.latest.counts)<4096)) {
-            g_position_memory_status=position_store_append(&g_position_store,&r)?1U:3U;
-        }
-    }
-    critical_exit(primask);
+     * reconnect paths cannot restart it. */
 }
 
-uint32_t motor_control_position_memory_status(void) { return g_position_memory_status; }
-bool motor_control_position_valid(void) { return g_position_valid && !g_position_restore_pending; }
-bool motor_control_position_restored(void) { return g_position_restored; }
+bool motor_control_position_valid(void) { return g_position_valid; }
 bool motor_control_power_loss_latched(void) { return g_position_power_lost; }
 
 void motor_control_service(void)
@@ -5775,7 +5849,7 @@ void motor_control_service(void)
         }
     }
     service_saved_profile();
-    service_position_memory();
+    service_position();
     service_arm_store();
 }
 
@@ -5940,8 +6014,10 @@ bool motor_control_get_feedback(motor_feedback_t *feedback)
     feedback->speed_feedback_valid = g_speed_feedback_valid;
     uint32_t speed_feedback_age_ticks = g_encoder_control_ticks -
                                         g_speed_feedback_last_tick;
-    feedback->target_speed_mrpm = g_target_speed_mrpm;
-    feedback->ramped_target_speed_mrpm = g_ramped_target_speed_mrpm;
+    /* IFSPEED reports its field: with no encoder it is the only speed known. */
+    bool if_speed = g_control_mode == MOTOR_MODE_IF_SPEED;
+    feedback->target_speed_mrpm = if_speed ? g_if_target_mrpm : g_target_speed_mrpm;
+    feedback->ramped_target_speed_mrpm = if_speed ? g_if_speed_mrpm : g_ramped_target_speed_mrpm;
     feedback->speed_integrator_ma = divide_round_i64(
         wide_snapshot.speed_integrator_accumulator,
         MOTOR_SPEED_KI_ACCUMULATOR_DIVISOR);
@@ -6290,7 +6366,6 @@ void motor_control_exti_irq(void)
 
 void motor_control_1ms_irq(void)
 {
-    ++g_position_memory_ms;
     uint32_t budget_primask = critical_enter();
     motor_current_budget_tick(&g_current_config, &g_current_budget,
         g_current_q_ma, g_current_q_reference_ma,
@@ -6299,7 +6374,7 @@ void motor_control_1ms_irq(void)
     if (g_control_mode == MOTOR_MODE_SPEED_CLOSED_LOOP || g_control_mode == MOTOR_MODE_POSITION_CLOSED_LOOP) {
         int32_t bound = speed_current_reference_limit_ma(0);
         g_current_q_reference_ma = clamp_i32(g_current_q_reference_ma, -bound, bound);
-        g_current_q_reference_filtered_q16 = clamp_i32(g_current_q_reference_filtered_q16, -bound*65536, bound*65536);
+        g_current_q_reference_filtered_q12 = clamp_i32(g_current_q_reference_filtered_q12, -bound*4096, bound*4096);
     }
     critical_exit(budget_primask);
     uint32_t joint_primask = critical_enter();
@@ -6337,8 +6412,27 @@ void motor_control_1ms_irq(void)
             absolute_i32(g_speed_mrpm) < 3000 && absolute_i32(g_current_q_reference_ma) >= 600;
         g_stall_ms = stalled ? g_stall_ms + 1U : 0U;
         if (g_stall_ms >= 2000U) { trip_from_irq(MOTOR_FAULT_STALL); }
+        if (g_control_mode == MOTOR_MODE_IF_SPEED) {
+            if (g_if_align_ms < IF_SPEED_ALIGN_MS) {
+                g_if_align_ms = if_speed_align_step(g_if_align_ms, g_open_loop_current_d_ramped_ma,
+                                                    g_open_loop_current_d_ma);
+            } else {
+                g_if_speed_mrpm = if_speed_step(g_if_speed_mrpm, g_if_target_mrpm,
+                                                IF_SPEED_ACCEL_MRPM_PER_MS);
+                g_phase_increment = if_speed_phase_increment(g_if_speed_mrpm,
+                    g_motor_profile->pole_pairs, MOTOR_PWM_FREQUENCY_HZ);
+            }
+            /* Out of step: only an encoder can tell, so only with one. */
+            bool measured = g_encoder_valid && g_speed_feedback_valid &&
+                (uint32_t)(g_encoder_control_ticks - g_speed_feedback_last_tick) <
+                    MOTOR_SPEED_FEEDBACK_TIMEOUT_TICKS;
+            g_if_slip_count = if_speed_slip_count(g_if_slip_count, g_if_speed_mrpm,
+                                                  g_speed_mrpm, measured);
+            if (g_if_slip_count >= IF_SPEED_SLIP_TRIP_COUNT) { trip_from_irq(MOTOR_FAULT_STALL); }
+        }
     } else {
         g_position_reached_ms = 0; g_stall_ms = g_overspeed_ms = g_thermal_ms = 0;
+        g_if_slip_count = 0U;
     }
 
     if (!g_pb10_protection_armed) {

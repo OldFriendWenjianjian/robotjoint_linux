@@ -19,6 +19,7 @@ int main(void)
     run("storage", test_storage);
     run("motor_model", test_motor_model);
     run("arm", test_arm);
+    run("fdcan", test_fdcan);
     printf("TOTAL %d checks, %d failures\n", g_test_checks, g_test_failures);
     return g_test_failures ? 1 : 0;
 }

@@ -118,10 +118,12 @@ static bool parse_hold_config(const char *text, motor_position_hold_config_t *co
     return motor_position_hold_config_valid(config);
 }
 
-static bool parse_current_config(const char *text, motor_current_config_t *config)
+static bool parse_current_config(const char *text, motor_current_config_t *config, bool *defaults)
 {
+    *defaults = false;
     if (text_equals(text, "RESET")) {
         *config = (motor_current_config_t)MOTOR_CURRENT_CONFIG_DEFAULT;
+        *defaults = true; /* the caller fills the motor's default */
         return true;
     }
     uint16_t v[6];
@@ -136,8 +138,10 @@ static bool parse_arm_config(const char *text, arm_config_t *config)
         *config = (arm_config_t)ARM_CONFIG_DEFAULT;
         return true;
     }
-    uint16_t v[5];
-    if (parse_unsigned_list(text, v, 5U, 60000U)) {
+    uint16_t v[6];
+    if (parse_unsigned_list(text, v, 6U, 60000U)) {
+        *config = (arm_config_t){v[0], v[1], v[2], v[3], v[4], v[5]};
+    } else if (parse_unsigned_list(text, v, 5U, 60000U)) {
         *config = (arm_config_t){v[0], v[1], v[2], v[3], v[4], 0U};
     } else if (parse_unsigned_list(text, v, 4U, 60000U)) {
         /* Without a descent limit the arm goes down as fast as it goes up
@@ -160,6 +164,18 @@ static bool parse_arm_load(char *argument, joint_command_t *command)
     return (*argument >= '0' && *argument <= '9') && (*second >= '0' && *second <= '9') &&
         parse_signed(argument, (uint32_t)ARM_LOAD_G_MAX, &command->value) &&
         parse_signed(second, (uint32_t)ARM_LOAD_MM_MAX, &command->value_max);
+}
+
+/* "a b": two signed millidegree angles within the arm's target range. */
+static bool parse_arm_swing(char *argument, joint_command_t *command)
+{
+    char *second = argument;
+    while ((*second != '\0') && (*second != ' ')) { ++second; }
+    if (*second == '\0') { return false; }
+    *second++ = '\0';
+    while (*second == ' ') { ++second; }
+    return parse_signed(argument, (uint32_t)ARM_TARGET_LIMIT_MDEG, &command->value) &&
+        parse_signed(second, (uint32_t)ARM_TARGET_LIMIT_MDEG, &command->value_max);
 }
 
 static bool parse_limit(char *argument, joint_command_t *command)
@@ -214,6 +230,9 @@ joint_command_t joint_command_parse(char *line)
     } else if (text_equals(name, "SPEED")) {
         command.has_speed = parse_speed_rpm(argument, &command.speed_mrpm);
         command.type = command.has_speed ? CMD_SPEED : CMD_INVALID;
+    } else if (text_equals(name, "IFSPEED")) {
+        command.has_speed = parse_speed_rpm(argument, &command.speed_mrpm);
+        command.type = command.has_speed ? CMD_IFSPEED : CMD_INVALID;
     } else if (text_equals(name, "POSITION")) {
         command.type = parse_position_counts(argument, &command.value) ?
             CMD_POSITION : CMD_INVALID;
@@ -232,7 +251,7 @@ joint_command_t joint_command_parse(char *line)
             command.value = argument[0] - '0';
         }
     } else if (text_equals(name, "CURRENT")) {
-        if (parse_current_config(argument, &command.current_config)) {
+        if (parse_current_config(argument, &command.current_config, &command.use_defaults)) {
             command.type = CMD_CURRENT_CONFIG;
         }
     } else if (text_equals(name, "CALSAVE") && bare) {
@@ -313,10 +332,16 @@ joint_command_t joint_command_parse(char *line)
         }
     } else if (text_equals(name, "ARMHOLD") && bare) {
         command.type = CMD_ARM_HOLD;
+    } else if (text_equals(name, "ARMSWING")) {
+        if (parse_arm_swing(argument, &command)) { command.type = CMD_ARM_SWING; }
     } else if (text_equals(name, "ARMCFG")) {
         if (parse_arm_config(argument, &command.arm_config)) { command.type = CMD_ARM_CONFIG; }
     } else if (text_equals(name, "ARMLOG") && bare) {
         command.type = CMD_ARM_LOG;
+    } else if (text_equals(name, "ARMBL") && bare) {
+        command.type = CMD_ARM_BACKLASH;
+    } else if (text_equals(name, "ARMBLLOG") && bare) {
+        command.type = CMD_ARM_BL_LOG;
     } else if (text_equals(name, "ARMFORGET") && bare) {
         command.type = CMD_ARM_FORGET;
     }
@@ -327,23 +352,29 @@ bool joint_command_is_query(joint_command_type_t type)
 {
     return type == CMD_INFO || type == CMD_TELEM || type == CMD_PARAMS ||
            type == CMD_CPU_FAULT || type == CMD_PING || type == CMD_HELP ||
-           type == CMD_ARM_LOG;
+           type == CMD_ARM_LOG || type == CMD_ARM_BL_LOG;
 }
 
 bool joint_command_is_arm_motion(joint_command_type_t type)
 {
-    return type == CMD_ARM_CAL || type == CMD_ARM_MOVE || type == CMD_ARM_HOLD;
+    return type == CMD_ARM_CAL || type == CMD_ARM_MOVE || type == CMD_ARM_HOLD || type == CMD_ARM_SWING ||
+           type == CMD_ARM_BACKLASH;
 }
 
 bool joint_command_is_motion(joint_command_type_t type)
 {
     return type == CMD_START || type == CMD_SPEED || type == CMD_POSITION ||
-           type == CMD_MOVE || type == CMD_HOLD || joint_command_is_arm_motion(type);
+           type == CMD_MOVE || type == CMD_HOLD || joint_command_is_local_motion(type);
+}
+
+bool joint_command_is_local_motion(joint_command_type_t type)
+{
+    return type == CMD_IFSPEED || joint_command_is_arm_motion(type);
 }
 
 const char *joint_command_can_text_error(joint_command_type_t type)
 {
-    if (joint_command_is_motion(type) && !joint_command_is_arm_motion(type)) {
+    if (joint_command_is_motion(type) && !joint_command_is_local_motion(type)) {
         return "ERR USE CIA402\r\n";
     }
     /* CANID / CANRESET would restart the CAN stack under its own reply. */

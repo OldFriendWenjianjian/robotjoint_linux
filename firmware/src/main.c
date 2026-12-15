@@ -426,9 +426,33 @@ static bool can_select_motor(int32_t type, uint32_t now)
     return true;
 }
 
-/* Fault Reset. Every FLT bit is latched until the MCU resets (as for the
- * RESET command), so an accepted Fault Reset runs that reset; it is refused
- * while PB10, the supplies or the MOS temperature still report the cause. */
+/* A latch of FLT_COMM alone (the host stopped talking, nothing is damaged) is
+ * cleared without an MCU reset, so the motor selection and calibration stay.
+ * The bridge must be off, the arm not braking and PB10 high; every other FLT
+ * bit still needs the reset. Returns false and clears nothing otherwise; once
+ * the checks pass, stop_motion() has already taken the motion command away,
+ * which a fault reset does in every case. */
+static bool soft_clear_comm_fault(uint32_t now)
+{
+    motor_feedback_t *f = &g_can_motor;
+    (void)motor_control_get_feedback(f);
+    if (f->fault_flags != MOTOR_FAULT_COMMUNICATION || f->enabled || f->pwm_main_output_enabled ||
+        !f->fault_input_high || motor_control_arm_braking()) { return false; }
+    stop_motion(now);
+    if (!motor_control_clear_comm_fault()) { return false; }
+    g_ctl = (controller_t){
+        .state = STARTUP_WAIT_READY,
+        .state_since_ms = now,
+        .commanded_mode = MOTOR_MODE_SPEED_CLOSED_LOOP,
+        .last_adc_self_test = g_ctl.last_adc_self_test,
+    };
+    return true;
+}
+
+/* Fault Reset. Every FLT bit except a lone FLT_COMM is latched until the MCU
+ * resets (as for the RESET command), so an accepted Fault Reset runs that
+ * reset; it is refused while PB10, the supplies or the MOS temperature still
+ * report the cause. */
 static bool can_fault_reset(void)
 {
     const uint32_t causes = MOTOR_POWER_STATUS_BUS_UNDERVOLT | MOTOR_POWER_STATUS_BUS_OVERVOLT |
@@ -438,6 +462,7 @@ static bool can_fault_reset(void)
     (void)motor_control_get_feedback(f);
     if (f->fault_flags == MOTOR_FAULT_NONE || !f->fault_input_high ||
         (f->power_fault_flags & causes) != 0U) { return false; }
+    if (soft_clear_comm_fault(g_milliseconds)) { return true; }
     stop_motion(g_milliseconds);
     g_can_fault_reset = true;
     return true;
@@ -553,7 +578,9 @@ static void can_feedback(uint32_t now)
     s.speed_valid = f->speed_feedback_valid;
     s.mos_valid = f->mos_ntc_valid;
     s.motor_valid = f->motor_ntc_valid;
-    s.arm_active = motor_control_arm_active();
+    fdcan_transport_counters(&s.can_tec, &s.can_rec, &s.can_bo, &s.can_lost);
+    /* Any SDO keeps local motion alive: the arm, and encoder-free speed started over 0x2020. */
+    s.arm_active = motor_control_arm_active() || f->mode == MOTOR_MODE_IF_SPEED;
     joint_can_feedback(&g_can, &s, now);
     g_can_feedback_ms = now;
 }
@@ -836,6 +863,7 @@ static const char *control_mode_name(motor_mode_t mode)
     case MOTOR_MODE_OPEN_LOOP:            return "OPEN";
     case MOTOR_MODE_OPEN_LOOP_CURRENT:    return "CURRENT";
     case MOTOR_MODE_ARM:                  return "ARM";
+    case MOTOR_MODE_IF_SPEED:             return "IFSPEED";
     default:                              return "OFF";
     }
 }
@@ -860,7 +888,7 @@ static void print_info(void)
     field_u32("CSENSEuVA", MOTOR_CURRENT_SENSE_UV_PER_A);
     uart_write(MOTOR_WIRING_UVW ? " WIRING=UVW" : " WIRING=VWU");
     uart_write(" BOARD=CP2624V02 ENCRES=16384 HW=STM32G473"
-               " CAPS=TELEM,PARAMS,SPEED,POSITION,CURRENTCFG,TUNE,CALSTORE,"
+               " CAPS=TELEM,PARAMS,SPEED,IFSPEED,POSITION,CURRENTCFG,TUNE,CALSTORE,"
                "PARAMSTORE,PROFILE,POSSTORE,HOLDCFG,CPUFAULT,CANOPEN,ARM\r\n");
 }
 
@@ -883,8 +911,6 @@ static void print_telemetry(const motor_feedback_t *f, uint32_t now)
     uart_write_i64(f->position_counts);
     uart_write(" POSAPI=1");
     field_u32("POSVALID", motor_control_position_valid() ? 1U : 0U);
-    field_u32("NVPOS", motor_control_position_memory_status());
-    field_u32("POSREST", motor_control_position_restored() ? 1U : 0U);
     field_u32("PFAIL", motor_control_power_loss_latched() ? 1U : 0U);
     field_i32("PTGT", f->target_position_counts);
     field_i32("IQ", f->current_q_ma);
@@ -907,6 +933,14 @@ static void print_telemetry(const motor_feedback_t *f, uint32_t now)
     field_u32("GEAR", f->gear_ratio);
     field_u32("RMAX", f->speed_limit_rpm);
     field_u32("CANOWN", joint_can_owns_control(&g_can) ? 1U : 0U);
+    {
+        uint32_t tec, rec, bus_off, lost;
+        fdcan_transport_counters(&tec, &rec, &bus_off, &lost);
+        field_u32("CANTEC", tec);
+        field_u32("CANREC", rec);
+        field_u32("CANBO", bus_off);
+        field_u32("CANLOST", lost);
+    }
     field_u32("PLIM", f->position_limits_enabled ? 1U : 0U);
     field_u32("CAL", f->calibrated ? 1U : 0U);
     field_u32("PVEL", f->position_max_speed_rpm);
@@ -928,6 +962,11 @@ static void print_telemetry(const motor_feedback_t *f, uint32_t now)
     field_u32("ARMN", arm.moves);
     field_u32("ARMFAIL", (uint32_t)arm.fail);
     field_u32("ARMBR", (uint32_t)arm.bridge);
+    field_u32("ARMSW", arm.swinging ? 1U : 0U);
+    field_i32("ARMBL", arm.backlash_mdeg);
+    field_i32("ARMBLSP", arm.backlash_spread_mdeg);
+    field_u32("ARMBLN", arm.backlash_valid);
+    field_u32("ARMBLF", (uint32_t)arm.backlash_fail);
     uart_write("\r\n");
 }
 
@@ -959,6 +998,8 @@ static void print_arm_parameters(void)
     field_u32("ARMDEC", r.config.dec);
     field_u32("ARMCUR", r.config.cur);
     field_u32("ARMVDN", r.config.down);
+    field_u32("ARMDUMP", r.config.dump);
+    field_u32("ARMIMAX", (uint32_t)round_float(r.i_max * 1000.0f));
 }
 
 /* ARMLOG N=k L1=start,target,error,overshoot,peak,settle,g,mm ... oldest first. */
@@ -986,6 +1027,31 @@ static void print_arm_log(void)
     uart_write("\r\n");
 }
 
+/* ARMBLLOG R=mdeg SP=mdeg N=valid F=fail S1=dir,mdeg,free_ma,ripple_ma,fit_n,bad ... per pair. */
+static void print_arm_backlash_log(void)
+{
+    static arm_bl_report_t r; /* 100+ bytes: off the stack */
+    motor_control_arm_backlash_report(&r);
+    uart_write("ARMBLLOG API=1");
+    field_i32("R", r.result_mdeg);
+    field_i32("SP", r.spread_mdeg);
+    field_u32("N", r.valid);
+    field_u32("F", (uint32_t)r.fail);
+    for (unsigned i = 0U; i < r.done && i < ARM_BL_STROKES; ++i) {
+        const arm_bl_stroke_t *s = &r.strokes[i];
+        uart_write(" S");
+        uart_write_u32(i + 1U);
+        uart_putc('=');
+        uart_write_i32(s->dir); uart_putc(',');
+        uart_write_i32(s->backlash_mdeg); uart_putc(',');
+        uart_write_i32(s->free_ma); uart_putc(',');
+        uart_write_u32(s->ripple_ma); uart_putc(',');
+        uart_write_u32(s->leave_n); uart_putc(',');
+        uart_write_u32(s->bad_at);
+    }
+    uart_write("\r\n");
+}
+
 static void print_parameters(const motor_feedback_t *f)
 {
     motor_loop_config_t loops;
@@ -1003,6 +1069,7 @@ static void print_parameters(const motor_feedback_t *f)
     field_u32("SKI", loops.speed_ki);
     field_u32("PPK", loops.position_kp);
     field_u32("SWIN", loops.speed_window_ms);
+    field_u32("IMAX", motor_type_current_max_ma(f->motor_type));
     field_u32("ICC", current.continuous_ma);
     field_u32("ICP", current.peak_ma);
     field_u32("IPT", current.peak_ms);
@@ -1073,15 +1140,15 @@ static void print_cpu_fault(void)
 static void print_help(void)
 {
     uart_write("HELP MOTOR 1..4 (1=100-6 2=100-36 3=86-6 4=86-36, required after reset);"
-               " SPEED rpm (0 or +/-10..RMAX); POSITION counts; MOVE counts; HOLD; STOP;"
+               " SPEED rpm (0 or +/-10..RMAX); IFSPEED rpm (no encoder); POSITION counts; MOVE counts; HOLD; STOP;"
                " ZEROPOS; PERF 0/1; PVEL rpm; VLIM 20..1350; STARTMOD 40..200;"
                " LIMIT min max / LIMIT OFF; TUNE skp ski ppk swin / TUNE RESET;"
                " CURRENT icc icp ipt irt irate ifrate / CURRENT RESET;"
                " HOLDCFG stiff damp cur / HOLDCFG RESET; CALSAVE CALLOAD CALCLEAR;"
                " PARAMSAVE PARAMLOAD PARAMDEFAULT PROFILESAVE; INFO TELEM PARAMS CPUFAULT PING;"
                " CANID 1..127; CANRESET; RESET (latched fault only);"
-               " ARMLOAD g mm; ARMCAL; ARM mdeg; ARMHOLD; ARMCFG vmax acc dec cur [down] / ARMCFG RESET;"
-               " ARMLOG; ARMFORGET\r\n");
+               " ARMLOAD g mm; ARMCAL; ARM mdeg; ARMSWING a b; ARMHOLD;"
+               " ARMCFG vmax acc dec cur [down [dump]] / ARMCFG RESET; ARMLOG; ARMFORGET; ARMBL; ARMBLLOG\r\n");
 }
 
 /* --------------------------------------------------------- commands */
@@ -1168,12 +1235,17 @@ static void handle_arm_motion(const joint_command_t *command)
         return;
     }
     arm_request_t request = command->type == CMD_ARM_CAL ? ARM_REQ_CAL :
-        (command->type == CMD_ARM_MOVE ? ARM_REQ_MOVE : ARM_REQ_HOLD);
-    int result = motor_control_arm_request(request, command->value);
+        (command->type == CMD_ARM_MOVE ? ARM_REQ_MOVE :
+         (command->type == CMD_ARM_SWING ? ARM_REQ_SWING :
+          (command->type == CMD_ARM_BACKLASH ? ARM_REQ_BACKLASH : ARM_REQ_HOLD)));
+    int result = request == ARM_REQ_SWING ?
+        motor_control_arm_swing(command->value, command->value_max) :
+        motor_control_arm_request(request, command->value);
     if (result != ARM_OK) {
         uart_write(result == ARM_ERR_NOT_CAL ? "ERR ARM NOT CALIBRATED\r\n" :
                    result == ARM_ERR_RANGE ? "ERR ARM RANGE\r\n" :
-                   result == ARM_ERR_CURRENT ? "ERR ARM CURRENT\r\n" : "ERR ARM CALIBRATING\r\n");
+                   result == ARM_ERR_CURRENT ? "ERR ARM CURRENT\r\n" :
+                   result == ARM_ERR_LOAD ? "ERR ARM LOAD\r\n" : "ERR ARM CALIBRATING\r\n");
         return;
     }
     g_ctl.commanded_mode = MOTOR_MODE_ARM;
@@ -1190,9 +1262,17 @@ static void handle_arm_motion(const joint_command_t *command)
     }
     if (request == ARM_REQ_CAL) {
         uart_write("OK ARMCAL STARTED\r\n");
+    } else if (request == ARM_REQ_BACKLASH) {
+        uart_write("OK ARMBL STARTED\r\n");
     } else if (request == ARM_REQ_MOVE) {
         uart_write("OK ARM TARGET=");
         uart_write_i32(command->value);
+        uart_write("\r\n");
+    } else if (request == ARM_REQ_SWING) {
+        uart_write("OK ARMSWING A=");
+        uart_write_i32(command->value);
+        uart_write(" B=");
+        uart_write_i32(command->value_max);
         uart_write("\r\n");
     } else {
         arm_status_t arm;
@@ -1232,7 +1312,7 @@ static void handle_command(command_source_t source, joint_command_t *command, ui
     if (type != CMD_INVALID && type != CMD_NONE && !joint_can_owns_control(&g_can)) {
         motor_control_host_heartbeat();
     }
-    if ((type == CMD_SPEED || type == CMD_START) &&
+    if ((type == CMD_SPEED || type == CMD_START || type == CMD_IFSPEED) &&
         absolute_i32(command->speed_mrpm) > (int32_t)motor_control_speed_limit_rpm() * 1000) {
         uart_write("ERR SPEED EXCEEDS MOTOR RMAX\r\n");
         return;
@@ -1241,6 +1321,11 @@ static void handle_command(command_source_t source, joint_command_t *command, ui
         g_ctl.start_requested = false;
         g_ctl.ready_qualifying = false;
         uart_write("ERR MOTOR SELECTION REQUIRED; USE MOTOR 1..4\r\n");
+        return;
+    }
+    /* The closed loops cannot take over a rotor whose angle nobody measured. */
+    if (f->mode == MOTOR_MODE_IF_SPEED && joint_command_is_motion(type) && type != CMD_IFSPEED) {
+        uart_write("ERR IFSPEED RUNNING; STOP FIRST\r\n");
         return;
     }
 
@@ -1289,6 +1374,9 @@ static void handle_command(command_source_t source, joint_command_t *command, ui
         break;
 
     case CMD_CURRENT_CONFIG:
+        if (command->use_defaults) {
+            motor_control_get_default_current_config(&command->current_config);
+        }
         if (configuration_window() && motor_control_set_current_config(&command->current_config)) {
             uart_write("OK CURRENT\r\n");
         } else {
@@ -1361,7 +1449,10 @@ static void handle_command(command_source_t source, joint_command_t *command, ui
         break;
 
     case CMD_ZERO_POSITION:
-        if (configuration_window() && motor_control_zero_position()) {
+        /* The new origin is only kept (saved) for a confirmed motor. */
+        if (!f->motor_confirmed) {
+            uart_write("ERR ZEROPOS REQUIRES MOTOR SELECTION; USE MOTOR 1..4\r\n");
+        } else if (configuration_window() && motor_control_zero_position()) {
             g_ctl.commanded_position_counts = 0;
             uart_write("OK ZEROPOS\r\n");
         } else {
@@ -1449,10 +1540,44 @@ static void handle_command(command_source_t source, joint_command_t *command, ui
         print_arm_log();
         break;
 
+    case CMD_ARM_BL_LOG:
+        print_arm_backlash_log();
+        break;
+
     case CMD_ARM_CAL:
     case CMD_ARM_MOVE:
     case CMD_ARM_HOLD:
+    case CMD_ARM_SWING:
+    case CMD_ARM_BACKLASH:
         handle_arm_motion(command);
+        break;
+
+    case CMD_IFSPEED:
+        if (g_ctl.state == STARTUP_FAULT) {
+            uart_write("ERR FAULT RESET REQUIRED\r\n");
+            break;
+        }
+        if (f->mode == MOTOR_MODE_IF_SPEED) {
+            (void)motor_control_set_if_speed_target(command->speed_mrpm);
+        } else if (g_ctl.state != STARTUP_WAIT_READY || g_ctl.start_requested ||
+                   motor_control_arm_braking()) {
+            uart_write("ERR IFSPEED REQUIRES WAIT PWM OFF\r\n");
+            break;
+        } else if (command->speed_mrpm == 0) {
+            uart_write("OK IFSPEED PRESET RPM=0; PWM OFF\r\n");
+            break;
+        } else if (!motor_control_start_if_speed(command->speed_mrpm)) {
+            uart_write("ERR NOT READY; CHECK TELEM FLT\r\n");
+            break;
+        } else {
+            g_ctl.commanded_mode = MOTOR_MODE_IF_SPEED;
+            g_ctl.can_motion = false;
+            g_ctl.state = STARTUP_RUN;
+            g_ctl.state_since_ms = now;
+        }
+        uart_write("OK IFSPEED RPM=");
+        uart_write_i32(command->speed_mrpm / 1000);
+        uart_write("\r\n");
         break;
 
     case CMD_SPEED:
@@ -1582,6 +1707,8 @@ static void handle_command(command_source_t source, joint_command_t *command, ui
         } else if (motor_control_arm_braking()) {
             /* A reset would drop the arm from where the brake holds it. */
             uart_write("ERR RESET BLOCKED; ARM BRAKING\r\n");
+        } else if (soft_clear_comm_fault(now)) {
+            uart_write("OK RESETTING SOFT\r\n");
         } else {
             reset_after_reply();
         }

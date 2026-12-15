@@ -801,7 +801,7 @@ DefaultValue=0x00000025
 PDOMapping=0
 
 [ManufacturerObjects]
-SupportedObjects=18
+SupportedObjects=19
 1=0x2000
 2=0x2001
 3=0x2002
@@ -818,8 +818,9 @@ SupportedObjects=18
 14=0x200F
 15=0x2010
 16=0x2011
-17=0x2020
-18=0x2021
+17=0x2012
+18=0x2020
+19=0x2021
 
 [2000]
 ParameterName=Node ID
@@ -1079,6 +1080,51 @@ PDOMapping=0
 
 [2011sub4]
 ParameterName=Speed feedback valid
+ObjectType=0x7
+DataType=0x0007
+AccessType=ro
+DefaultValue=0
+PDOMapping=0
+
+[2012]
+ParameterName=CAN diagnostics
+ObjectType=0x9
+SubNumber=5
+
+[2012sub0]
+ParameterName=Highest sub-index supported
+ObjectType=0x7
+DataType=0x0005
+AccessType=const
+DefaultValue=4
+PDOMapping=0
+
+[2012sub1]
+ParameterName=Transmit error counter
+ObjectType=0x7
+DataType=0x0007
+AccessType=ro
+DefaultValue=0
+PDOMapping=0
+
+[2012sub2]
+ParameterName=Receive error counter
+ObjectType=0x7
+DataType=0x0007
+AccessType=ro
+DefaultValue=0
+PDOMapping=0
+
+[2012sub3]
+ParameterName=Bus-off count since boot
+ObjectType=0x7
+DataType=0x0007
+AccessType=ro
+DefaultValue=0
+PDOMapping=0
+
+[2012sub4]
+ParameterName=Lost RX frames since boot
 ObjectType=0x7
 DataType=0x0007
 AccessType=ro

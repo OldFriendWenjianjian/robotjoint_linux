@@ -89,7 +89,7 @@ bool validInfo(const Fields &f)
 bool validTelemetry(const Fields &f)
 {
     const QStringList states={"WAIT","ALIGN","ZERO","DARM","DPROBE","DSET","RUN","VTAL","VTSW","SWAL","SWEEP","FAULT"};
-    const QStringList modes={"OFF","SPEED","POSITION","DIRPROBE","OPEN","CURRENT","ARM"};
+    const QStringList modes={"OFF","SPEED","POSITION","DIRPROBE","OPEN","CURRENT","ARM","IFSPEED"};
     if (f.value("API") != "1" || !states.contains(f.value("ST")) || !modes.contains(f.value("MODE"))) return false;
     for (const auto key : {"MS","EN","MOE","START","FLT","ANG","ENC","SPDm","SPDV","POS","PTGT",
                            "IQ","BUSmV","MOSmC","MOSOK","MTYPE","MCONF","GEAR","RMAX","CANOWN","PLIM","READY"})
@@ -114,7 +114,7 @@ bool validParameters(const Fields &f)
     for(const auto key:{"MCONF","PERF","PLIM","CAL"}) if(!inRange(f,key,0,1)) return false;
     if(!inRange(f,"SKP",500,5000)||!inRange(f,"SKI",0,10000)||!inRange(f,"PPK",4,55)||
        !QStringList{"10","20","40"}.contains(f.value("SWIN"))) return false;
-    if(!inRange(f,"ICC",200,2000)||!inRange(f,"ICP",f.value("ICC").toInt(),2000)||
+    if(!inRange(f,"ICC",200,40000)||!inRange(f,"ICP",f.value("ICC").toInt(),40000)||
        !inRange(f,"IPT",0,1000)||!inRange(f,"IRT",500,10000)) return false;
     for(const auto key:{"IRATE","IFRATE"})
         if(!inRange(f,key,100,20000)||f.value(key).toInt()%100) return false;
@@ -156,9 +156,12 @@ bool armTelemetry(const Fields &f, ArmTelemetry *arm)
 {
     for (const auto key : {"ARMANG","ARMTGT","ARMVEL","ARMERR"})
         if (!inRange(f,key,-2147483648LL,2147483647LL)) return false;
-    if (!inRange(f,"ARMST",Arm::Off,Arm::CalibrationFailed) || !inRange(f,"ARMCALP",0,100) || !inRange(f,"ARMOK",0,1) ||
+    if (!inRange(f,"ARMST",Arm::Off,Arm::Backlash) || !inRange(f,"ARMCALP",0,100) || !inRange(f,"ARMOK",0,1) ||
         !inRange(f,"ARMSETMS",0,4294967295LL) || !inRange(f,"ARMN",0,4294967295LL) || !inRange(f,"ARMFAIL",0,255) ||
-        (f.contains("ARMBR") && !inRange(f,"ARMBR",Arm::BridgeOff,Arm::Running))) return false;
+        (f.contains("ARMBR") && !inRange(f,"ARMBR",Arm::BridgeOff,Arm::Running)) ||
+        (f.contains("ARMSW") && !inRange(f,"ARMSW",0,1)) ||
+        (f.contains("ARMBL") && (!inRange(f,"ARMBL",-1,2147483647LL) || !inRange(f,"ARMBLSP",-1,2147483647LL) ||
+                                 !inRange(f,"ARMBLN",0,255) || !inRange(f,"ARMBLF",0,255)))) return false;
     if (arm) {
         const auto n = [&f](const char *key){ return f.value(QString::fromLatin1(key)).toLongLong(); };
         arm->state = int(n("ARMST")); arm->progress = int(n("ARMCALP")); arm->failure = int(n("ARMFAIL"));
@@ -166,15 +169,34 @@ bool armTelemetry(const Fields &f, ArmTelemetry *arm)
         arm->angle = n("ARMANG"); arm->target = n("ARMTGT"); arm->velocity = n("ARMVEL");
         arm->error = n("ARMERR"); arm->settleMs = n("ARMSETMS"); arm->moves = n("ARMN");
         arm->bridge = f.contains("ARMBR") ? int(n("ARMBR")) : -1;
+        arm->swinging = n("ARMSW") == 1;
+        const bool backlash = f.contains("ARMBL");
+        arm->backlash = backlash ? n("ARMBL") : -1;
+        arm->backlashSpread = backlash ? n("ARMBLSP") : -1;
+        arm->backlashStrokes = backlash ? int(n("ARMBLN")) : 0;
+        arm->backlashFailure = backlash ? int(n("ARMBLF")) : 0;
     }
     return true;
 }
 bool armActive(const Fields &f)
-{ return inRange(f,"ARMBR",Arm::Running,Arm::Running) || inRange(f,"ARMST",Arm::Calibrating,Arm::Holding); }
+{
+    return inRange(f,"ARMBR",Arm::Running,Arm::Running) || inRange(f,"ARMST",Arm::Calibrating,Arm::Holding) ||
+        inRange(f,"ARMST",Arm::Backlash,Arm::Backlash) || inRange(f,"ARMSW",1,1);
+}
+bool localMotionActive(const Fields &f)
+{
+    // Motion started over the text channel: the swing arm, or encoder-free speed (IFSPEED).
+    return armActive(f) || f.value("MODE")==QLatin1String("IFSPEED");
+}
 QString armFailureText(int code)
 {
     const QStringList reasons={QString(),QStringLiteral("参数不符"),QStringLiteral("电流不足"),QStringLiteral("转不动"),
         QStringLiteral("已中止"),QStringLiteral("数据不足")};
+    return code>0 && code<reasons.size() ? reasons.at(code) : QString();
+}
+QString armBacklashFailureText(int code)
+{
+    const QStringList reasons={QString(),QStringLiteral("没碰到齿面"),QStringLiteral("数据不足"),QStringLiteral("已中止")};
     return code>0 && code<reasons.size() ? reasons.at(code) : QString();
 }
 QByteArray armLoadCommand(qint64 grams, qint64 millimeters)
@@ -187,17 +209,25 @@ QByteArray armMoveCommand(qint64 millidegrees)
     if (millidegrees < -Arm::TargetLimit || millidegrees > Arm::TargetLimit) return {};
     return "ARM " + QByteArray::number(millidegrees);
 }
-QByteArray armConfigCommand(qint64 speed, qint64 acceleration, qint64 deceleration, qint64 current, qint64 down)
+QByteArray armSwingCommand(qint64 a, qint64 b)
+{
+    if (a < -Arm::TargetLimit || a > Arm::TargetLimit || b < -Arm::TargetLimit || b > Arm::TargetLimit) return {};
+    return "ARMSWING " + QByteArray::number(a) + ' ' + QByteArray::number(b);
+}
+QByteArray armConfigCommand(qint64 speed, qint64 acceleration, qint64 deceleration, qint64 current, qint64 down, qint64 dump)
 {
     // down = 0: no fifth value, the firmware then descends as fast as it climbs (vmax); the
-    // regeneration it can burn still limits the descent.
+    // regeneration it can burn still limits the descent. dump < 0: no sixth value (0: no dump load);
+    // it needs the fifth before it.
     if (speed < Arm::SpeedMinimum || speed > Arm::SpeedLimit ||
         acceleration < Arm::AccelerationMinimum || acceleration > Arm::AccelerationLimit ||
         deceleration < Arm::AccelerationMinimum || deceleration > Arm::AccelerationLimit ||
-        current < 1000 || current > 12000 || (down != 0 && (down < 10 || down > speed))) return {};
+        current < Arm::CurrentMinimum || current > Arm::CurrentLimit || (down != 0 && (down < 10 || down > speed)) ||
+        dump > Arm::DumpLimit || (dump >= 0 && down == 0)) return {};
     auto command = "ARMCFG " + QByteArray::number(speed) + ' ' + QByteArray::number(acceleration) + ' ' +
         QByteArray::number(deceleration) + ' ' + QByteArray::number(current);
     if (down != 0) command += ' ' + QByteArray::number(down);
+    if (dump >= 0) command += ' ' + QByteArray::number(dump);
     return command;
 }
 }

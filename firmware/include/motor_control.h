@@ -92,6 +92,7 @@ static inline bool motor_position_hold_config_valid(const motor_position_hold_co
 bool motor_control_set_position_hold_config(const motor_position_hold_config_t *config);
 void motor_control_get_position_hold_config(motor_position_hold_config_t *config);
 void motor_control_get_default_position_hold_config(motor_position_hold_config_t *config);
+void motor_control_get_default_current_config(motor_current_config_t *config);
 static inline bool motor_loop_config_valid(const motor_loop_config_t *c)
 {
     return c && c->speed_kp >= MOTOR_SPEED_KP_MIN && c->speed_kp <= MOTOR_SPEED_KP_MAX &&
@@ -135,11 +136,16 @@ typedef enum
     MOTOR_TYPE_68_36 = 4    /* UE6815, 36:1; Qt display 86-36 */
 } motor_type_t;
 
+/* The hold current defaults to the motor's ceiling: ICC/ICP alone limit the
+ * current in every mode (user's choice, 2026-12-14). */
 static inline motor_position_hold_config_t motor_default_position_hold(motor_type_t type)
 {
-    return type == MOTOR_TYPE_100_6 || type == MOTOR_TYPE_100_36 ?
+    bool ue9017 = type == MOTOR_TYPE_100_6 || type == MOTOR_TYPE_100_36;
+    motor_position_hold_config_t c = ue9017 ?
         (motor_position_hold_config_t)MOTOR_POSITION_HOLD_UE9017 :
         (motor_position_hold_config_t)MOTOR_POSITION_HOLD_DEFAULT;
+    c.current_ma = ue9017 ? MOTOR_UE9017_CURRENT_MAX_MA : MOTOR_UE6815_CURRENT_MAX_MA;
+    return c;
 }
 
 /* PVEL default must stay inside the PERF=0 speed range of every model. */
@@ -152,6 +158,21 @@ static inline uint16_t motor_default_position_speed(motor_type_t type)
 static inline bool motor_type_is_ue9017(motor_type_t type)
 {
     return type == MOTOR_TYPE_100_6 || type == MOTOR_TYPE_100_36;
+}
+
+/* mA, phase peak: the most current any mode may use (current_envelope.h). */
+static inline uint16_t motor_type_current_max_ma(motor_type_t type)
+{
+    return motor_type_is_ue9017(type) ? MOTOR_UE9017_CURRENT_MAX_MA : MOTOR_UE6815_CURRENT_MAX_MA;
+}
+
+/* Default ICC = ICP = the motor's ceiling, no peak time: one setting, at
+ * the full value unless lowered, limits the current in every mode (SPEED,
+ * POSITION, IFSPEED, the arm). User's choice, 2026-12-14. */
+static inline motor_current_config_t motor_default_current_config(motor_type_t type)
+{
+    uint16_t max = motor_type_current_max_ma(type);
+    return (motor_current_config_t){max, max, 0U, 2000U, 5000U, 5000U};
 }
 
 static inline uint8_t motor_type_gear_ratio(motor_type_t type)
@@ -188,7 +209,8 @@ typedef enum
     MOTOR_MODE_SPEED_CLOSED_LOOP,
     MOTOR_MODE_POSITION_CLOSED_LOOP,
     MOTOR_MODE_DIRECTION_PROBE,
-    MOTOR_MODE_ARM          /* swing arm, firmware/ARM.md */
+    MOTOR_MODE_ARM,         /* swing arm, firmware/ARM.md */
+    MOTOR_MODE_IF_SPEED     /* encoder-free speed: a turning current vector (IFSPEED, if_speed.h) */
 } motor_mode_t;
 
 enum
@@ -456,6 +478,15 @@ void motor_control_set_open_loop(uint32_t phase_hz_milli,
 void motor_control_set_open_loop_current(uint32_t phase_hz_milli,
                                          int32_t current_d_ma);
 void motor_control_set_open_loop_phase(uint16_t phase_u16);
+/* Encoder-free speed (IFSPEED). Starts only from standstill with the bridge
+ * off: a current vector of the continuous setting (ICC) is held at 0° for
+ * IF_SPEED_ALIGN_MS, then turns toward target_mrpm. Needs no encoder, no
+ * calibration and no saved position. */
+bool motor_control_ready_to_start_without_encoder(void);
+bool motor_control_start_if_speed(int32_t target_mrpm);
+/* New target while IFSPEED runs (0 stops the field and holds the rotor
+ * with the current); false in any other mode. */
+bool motor_control_set_if_speed_target(int32_t target_mrpm);
 
 /* zero_raw_angle is captured while the phase-zero alignment vector is held. */
 bool motor_control_configure_encoder(uint16_t zero_raw_angle);
@@ -474,9 +505,7 @@ bool motor_control_zero_position(void);
 bool motor_control_rezero_holding_position(void);
 /* CAN 0x6081: PVEL 1..RMAX, also while running (H1/RS485 PVEL stays stopped-only). */
 bool motor_control_update_position_max_speed(uint16_t rpm);
-uint32_t motor_control_position_memory_status(void);
 bool motor_control_position_valid(void);
-bool motor_control_position_restored(void);
 bool motor_control_power_loss_latched(void);
 bool motor_control_set_performance(bool enabled);
 uint16_t motor_control_speed_limit_rpm(void);
@@ -493,6 +522,7 @@ bool motor_control_set_voltage_limit(uint16_t limit_permille);
  * still (STOP, CAN disable and soft faults alike). */
 bool motor_control_enter_arm_mode(void);
 int motor_control_arm_request(arm_request_t request, int32_t target_mdeg);
+int motor_control_arm_swing(int32_t a_mdeg, int32_t b_mdeg);
 void motor_control_arm_cancel(void);
 bool motor_control_arm_set_load(int32_t grams, int32_t millimeters);
 bool motor_control_arm_set_config(const arm_config_t *config);
@@ -503,12 +533,16 @@ bool motor_control_arm_stop_wanted(void);
 void motor_control_arm_status(arm_status_t *status);
 void motor_control_arm_report(arm_report_t *report);
 bool motor_control_arm_log(unsigned index, arm_log_t *entry, unsigned *count);
+void motor_control_arm_backlash_report(arm_bl_report_t *report);
 
 bool motor_control_set_enable(bool enable);
 bool motor_control_ready_to_start(void);
 bool motor_control_fault_is_clear(void);
 void motor_control_latch_fault(uint32_t fault_flags);
 void motor_control_latch_calibration_fault(uint32_t reason);
+/* Clears a latch whose only bit is MOTOR_FAULT_COMMUNICATION (bridge off, no
+ * arm brake, PB10 high) without an MCU reset. false: nothing changed. */
+bool motor_control_clear_comm_fault(void);
 void motor_control_service(void);
 void motor_control_1ms_irq(void);
 void motor_control_set_encoder_sampling(bool enabled);

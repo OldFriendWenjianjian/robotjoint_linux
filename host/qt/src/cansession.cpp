@@ -27,7 +27,9 @@ constexpr int ResetMs = 5000;          // Fault Reset with FLT != 0 restarts the
 constexpr int ArmKeepAliveMs = 200;     // ARM.md §4/§6: arm motion over 0x2020 stops after 1.5 s without SDO
 constexpr qint64 PositionLimit = 1000000000;
 
-bool armMotionVerb(const QByteArray &verb) { return verb == "ARM" || verb == "ARMCAL" || verb == "ARMHOLD"; }
+bool armMotionVerb(const QByteArray &verb)
+{ return verb == "ARM" || verb == "ARMCAL" || verb == "ARMHOLD" || verb == "ARMSWING" || verb == "ARMBL" ||
+         verb == "IFSPEED"; }
 
 quint8 byteAt(const QByteArray &data, int at) { return quint8(data.at(at)); }
 quint16 le16(const QByteArray &data, int at) { return quint16(byteAt(data, at) | (quint16(byteAt(data, at + 1)) << 8)); }
@@ -58,6 +60,10 @@ QByteArray sdoError(quint16 index, quint32 abort)
 
 CanSession::CanSession(QObject *parent) : QObject(parent), m_bus(new SlcanBus(this))
 {
+    m_hooks.find = [](const CanAdapterRef &previous) { return SlcanBus::matchAdapter(previous, SlcanBus::adapters()); };
+    m_hooks.openBus = [](SlcanBus &bus, const QString &port) { return bus.open(port); };
+    m_reconnectTimer.setSingleShot(true);
+    connect(&m_reconnectTimer, &QTimer::timeout, this, &CanSession::reconnectNow);
     m_tick.setInterval(TickMs);
     m_tick.setTimerType(Qt::PreciseTimer);
     connect(&m_tick, &QTimer::timeout, this, &CanSession::tick);
@@ -71,11 +77,11 @@ CanSession::CanSession(QObject *parent) : QObject(parent), m_bus(new SlcanBus(th
         if (m_opening && !m_closing) startIdentification();
     });
     connect(m_bus, &SlcanBus::closed, this, [this] {
-        if (!m_closing && (m_open || m_opening)) fail(QStringLiteral("CAN 适配器已关闭。"));
+        if (!m_closing && (m_open || m_opening)) fail(QStringLiteral("CAN 适配器已关闭。"), true);
     });
     connect(m_bus, &SlcanBus::frameReceived, this, &CanSession::receiveFrame);
     connect(m_bus, &SlcanBus::failed, this, [this](const QString &message) {
-        if (!m_closing && (m_open || m_opening)) fail(message);
+        if (!m_closing && (m_open || m_opening)) fail(message, true);
     });
     connect(m_bus, &SlcanBus::logMessage, this, &CanSession::logMessage);
 }
@@ -104,15 +110,56 @@ bool CanSession::open(const QString &port, int node)
 {
     disconnectPort();
     if (!selectNode(node)) return false;
+    const auto adapter = m_hooks.find({port, {}});
+    m_adapter = {port, adapter.port == port ? adapter.serial : QString()};
+    m_autoReconnect = true;
+    m_guardAdoption = false;
+    m_lastUid.clear();
+    return openBus(port);
+}
+
+bool CanSession::openBus(const QString &port)
+{
     m_send = [this](const CanFrame &frame) { return m_bus->send(frame); };
     m_close = [this] { m_bus->close(); };
     m_opening = true;
     emit busyChanged(true);
-    if (!m_bus->open(port)) {
-        if (m_opening) fail(QStringLiteral("CAN 适配器打开失败。"));
+    if (!m_hooks.openBus(*m_bus, port)) {
+        if (m_opening) fail(QStringLiteral("CAN 适配器打开失败。"), true);
         return false;
     }
     return m_opening || m_open;
+}
+
+void CanSession::setReconnectHooks(ReconnectHooks hooks)
+{
+    if (!hooks.find) hooks.find = [](const CanAdapterRef &previous) { return SlcanBus::matchAdapter(previous, SlcanBus::adapters()); };
+    if (!hooks.openBus) hooks.openBus = [](SlcanBus &bus, const QString &port) { return bus.open(port); };
+    m_hooks = std::move(hooks);
+}
+
+// Reopens the adapter after a link failure. It only identifies the node again:
+// no NMT command beyond the normal start, no control word, no fault reset.
+void CanSession::reconnectNow()
+{
+    if (!m_autoReconnect || m_open || m_opening) return;
+    const auto adapter = m_hooks.find(m_adapter);
+    if (adapter.port.isEmpty()) {
+        fail(QStringLiteral("未找到 CAN 适配器。"), true);
+        return;
+    }
+    m_adapter = adapter;
+    m_guardAdoption = true;
+    emit logMessage(QStringLiteral("重新打开 CAN 适配器 %1。").arg(adapter.port));
+    openBus(adapter.port);
+}
+
+void CanSession::endReconnect()
+{
+    const bool active = m_reconnectAttempt > 0;
+    m_reconnectTimer.stop();
+    m_reconnectAttempt = 0;
+    if (active) emit reconnecting(0, m_hooks.attempts);
 }
 
 void CanSession::attachTransport(std::function<bool(const CanFrame &)> send, std::function<void()> close, int node)
@@ -185,20 +232,43 @@ void CanSession::identified()
     query("INFO", Priority::Control);
 }
 
-void CanSession::fail(const QString &message)
+void CanSession::fail(const QString &message, bool recoverable)
 {
     if (m_closing) return;
+    const bool retry = recoverable && m_autoReconnect && (m_ready || m_reconnectAttempt > 0) &&
+        m_reconnectAttempt < m_hooks.attempts;
     emit logMessage(message);
-    emit linkError(message);
+    // The first failure tells the UI to drop pending work; the retries stay quiet until the last one.
+    if (!retry || m_reconnectAttempt == 0) emit linkError(message);
     if (m_commandActive) {
         const auto text = m_commandText;
         m_commandActive = false;
         emit commandFinished(QString::fromLatin1(text), false, QStringLiteral("未确认执行结果；通信已停止"));
     }
-    disconnectPort();
+    teardown();
+    if (retry) {
+        ++m_reconnectAttempt;
+        emit logMessage(QStringLiteral("CAN 链路中断，%1 ms 后重连（%2/%3）。")
+                            .arg(m_hooks.delayMs).arg(m_reconnectAttempt).arg(m_hooks.attempts));
+        emit reconnecting(m_reconnectAttempt, m_hooks.attempts);
+        m_reconnectTimer.start(m_hooks.delayMs);
+    } else {
+        m_autoReconnect = false;
+        m_guardAdoption = false;
+        endReconnect();
+    }
 }
 
 void CanSession::disconnectPort()
+{
+    if (m_closing) return;
+    m_autoReconnect = false;
+    m_guardAdoption = false;
+    endReconnect();
+    teardown();
+}
+
+void CanSession::teardown()
 {
     if (m_closing) return;
     const bool wasOpen = m_open || m_opening;
@@ -236,6 +306,7 @@ void CanSession::disconnectPort()
     m_telemetry.clear();
     m_parameters.clear();
     m_lastTelemetry = m_lastEmit = -1;
+    m_canCounters.clear();
     m_lastHeartbeat = m_lastPdo = m_lastTpdo1 = m_lastNmtStart = -1;
     m_heartbeatMs = 1000;
     m_gear = 0;
@@ -255,6 +326,7 @@ void CanSession::setReady(bool ready)
 {
     if (m_ready == ready) return;
     m_ready = ready;
+    if (ready) endReconnect();
     emit readyChanged(ready);
 }
 
@@ -276,7 +348,7 @@ bool CanSession::transmit(quint32 id, const QByteArray &data)
     frame.id = id;
     frame.data = data;
     if (m_send(frame)) return true;
-    if (m_open || m_opening) fail(QStringLiteral("CAN 报文发送失败，请检查适配器。"));
+    if (m_open || m_opening) fail(QStringLiteral("CAN 报文发送失败，请检查适配器。"), true);
     return false;
 }
 
@@ -330,11 +402,11 @@ void CanSession::watchdog()
     const qint64 limit = 3LL * m_heartbeatMs;
     const qint64 alive = qMax(qMax(m_lastHeartbeat, m_lastPdo), m_openedAt);
     if (t - alive > limit) {
-        fail(QStringLiteral("CAN 节点 %1 掉线：%2 ms 内没有收到心跳或 PDO，请检查接线和供电。").arg(m_node).arg(t - alive));
+        fail(QStringLiteral("CAN 节点 %1 掉线：%2 ms 内没有收到心跳或 PDO，请检查接线和供电。").arg(m_node).arg(t - alive), true);
         return;
     }
     if (m_ready && t - qMax(m_lastTpdo1, m_lastNmtStart) > limit)
-        fail(QStringLiteral("CAN 节点 %1 的实时数据（TPDO1）已中断 %2 ms。").arg(m_node).arg(t - qMax(m_lastTpdo1, m_lastNmtStart)));
+        fail(QStringLiteral("CAN 节点 %1 的实时数据（TPDO1）已中断 %2 ms。").arg(m_node).arg(t - qMax(m_lastTpdo1, m_lastNmtStart)), true);
 }
 
 // ---- SDO client -------------------------------------------------------------
@@ -475,9 +547,11 @@ void CanSession::sdoTimeout()
     const auto object = sdoObject(m_job.index, m_job.sub);
     if (m_attempt >= SdoRetries) {
         fail(QStringLiteral("CAN 节点 %1 未回应 SDO %2（已重试 %3 次），请检查接线、终端电阻、节点地址及设备供电。")
-                 .arg(m_node).arg(object).arg(SdoRetries));
+                 .arg(m_node).arg(object).arg(SdoRetries), true);
         return;
     }
+    // The first loss may be the adapter's CAN side stuck: restart its channel before the retry.
+    if (m_attempt == 0) m_bus->resetChannel();
     ++m_attempt;
     emit logMessage(QStringLiteral("SDO %1 应答超时，第 %2 次重试。").arg(object).arg(m_attempt));
     // The node answers a repeated segment request again without executing it twice.
@@ -489,7 +563,7 @@ void CanSession::retryExchange(const QString &reason)
     countBadFrame();
     if (m_attempt >= SdoRetries) {
         transmit(Cob::SdoRequest + m_node, sdo(0x80, 0x2020, 0, Abort::Command));
-        if (m_open) fail(QStringLiteral("CAN 0x2020 传输错误：%1（已重试 %2 次）。").arg(reason).arg(SdoRetries));
+        if (m_open) fail(QStringLiteral("CAN 0x2020 传输错误：%1（已重试 %2 次）。").arg(reason).arg(SdoRetries), true);
         return;
     }
     ++m_attempt;
@@ -774,6 +848,13 @@ void CanSession::receiveQuery(const QByteArray &text, const QByteArray &line, bo
     const auto fields = JointProtocol::parseFields(line);
     if (text == "INFO") {
         if (!JointProtocol::validInfo(fields)) { fail(QStringLiteral("设备协议不兼容，请使用匹配的固件。")); return; }
+        const auto uid = fields.value(QStringLiteral("UID"));
+        if (m_reconnectAttempt > 0 && !m_lastUid.isEmpty() && !uid.isEmpty() && uid != m_lastUid) {
+            // Another joint answers on this node address: never carry on as if nothing happened.
+            fail(QStringLiteral("重连后的设备不是掉线前的关节（UID %1，原 %2），已停止重连。").arg(uid, m_lastUid));
+            return;
+        }
+        if (!uid.isEmpty()) m_lastUid = uid;
         emit logMessage(QStringLiteral("接收  %1").arg(QString::fromLatin1(line)));
         const bool first = !m_haveInfo;
         m_haveInfo = true;
@@ -792,9 +873,17 @@ void CanSession::receiveQuery(const QByteArray &text, const QByteArray &line, bo
     } else {
         if (!JointProtocol::validTelemetry(fields)) { fail(QStringLiteral("遥测字段缺失或数值无效。")); return; }
         m_telemetry = fields;
+        logCanCounters(fields);
         m_gear = fields.value(QStringLiteral("GEAR")).toInt();
         m_lastTelemetry = now();
-        setArmActive(JointProtocol::armActive(fields));
+        // After an automatic reconnect nobody asked for the motion that is still running: stop it, never adopt it.
+        bool stopRunning = false;
+        if (!m_ready && m_guardAdoption) {
+            m_guardAdoption = false;
+            stopRunning = JointProtocol::localMotionActive(fields) || fields.value(QStringLiteral("EN")) == QLatin1String("1") ||
+                (m_haveStatus && state() == DriveState::OperationEnabled);
+        }
+        setArmActive(stopRunning ? false : JointProtocol::localMotionActive(fields));
         if (readback) m_holdEmit = false;
         if (!m_ready) {
             m_msBase = fields.value(QStringLiteral("MS")).toUInt();
@@ -803,8 +892,28 @@ void CanSession::receiveQuery(const QByteArray &text, const QByteArray &line, bo
             emit logMessage(QStringLiteral("CAN 节点 %1 已连接（CiA 402）。").arg(m_node));
             emit busyChanged(busy());
         }
-        if (!m_holdEmit) emitTelemetry();
+        if (stopRunning && m_open) {
+            emit logMessage(QStringLiteral("自动重连后设备仍在运动，已发送停止。"));
+            // Always with the text STOP as well: the motion may be local (arm, IFSPEED) whatever EN/ST say.
+            if (m_commandActive) emergencyStop();
+            else { beginCommand("STOP", "STOP"); startStop(true); }
+        }
+        if (m_open && !m_holdEmit) emitTelemetry();
     }
+}
+
+// The firmware's CAN error counters (TELEM CANTEC/CANREC/CANBO/CANLOST): one log line per change.
+void CanSession::logCanCounters(const JointProtocol::Fields &fields)
+{
+    if (!fields.contains(QStringLiteral("CANBO"))) return; // older firmware
+    const auto value = [&fields](const char *key) { return fields.value(QString::fromLatin1(key)).toULongLong(); };
+    const QString text = QStringLiteral("TEC=%1 REC=%2 总线关闭=%3 丢帧=%4")
+        .arg(value("CANTEC")).arg(value("CANREC")).arg(value("CANBO")).arg(value("CANLOST"));
+    if (text == m_canCounters) return;
+    const bool first = m_canCounters.isEmpty();
+    m_canCounters = text;
+    if (first && value("CANBO") == 0 && value("CANLOST") == 0) return; // a clean baseline
+    emit logMessage(QStringLiteral("固件 CAN 计数  %1").arg(text));
 }
 
 JointProtocol::Fields CanSession::mergedTelemetry() const
@@ -982,8 +1091,8 @@ void CanSession::dispatch(const QByteArray &verb, const QList<QByteArray> &words
     } else if (verb == "START") {
         finishCommand(false, "ERR USE CIA402");
     } else {
-        // Queries, parameters and all swing-arm commands (ARM, ARMCAL, ARMHOLD, ARMLOAD,
-        // ARMCFG, ARMLOG, ARMFORGET) go raw through the 0x2020 text channel.
+        // Queries, parameters and all swing-arm commands (ARM, ARMSWING, ARMCAL, ARMHOLD, ARMBL,
+        // ARMLOAD, ARMCFG, ARMLOG, ARMBLLOG, ARMFORGET) go raw through the 0x2020 text channel.
         runText(m_commandText);
     }
 }
@@ -1117,8 +1226,8 @@ void CanSession::runMotor(qint64 model)
 void CanSession::runText(const QByteArray &command)
 {
     const QByteArray verb = command.simplified().split(' ').first().toUpper();
-    // ARMLOG answers with its record line, not with an OK line.
-    const QByteArray expected = verb == "ARMLOG" ? verb : "OK " + verb;
+    // ARMLOG and ARMBLLOG answer with their record line, not with an OK line.
+    const QByteArray expected = verb == "ARMLOG" || verb == "ARMBLLOG" ? verb : "OK " + verb;
     const bool armMotion = armMotionVerb(verb);
     exchange(command, Priority::Command, m_flow, false, [this, expected, armMotion](const SdoResult &result) {
         if (!result.ok) {
@@ -1134,7 +1243,7 @@ void CanSession::runText(const QByteArray &command)
             if (line.startsWith(expected) && (line.size() == expected.size() || line.at(expected.size()) == ' '
                                               || line.at(expected.size()) == '=')) {
                 // Accepted arm motion is kept alive at once, before the readback TELEM reports it.
-                if (armMotion) setArmActive(true);
+                if (armMotion && !line.startsWith("OK IFSPEED PRESET")) setArmActive(true);
                 finishCommand(true, line);
                 return;
             }
