@@ -419,6 +419,7 @@ private slots:
         QStringList logs;
         int opens = 0;
         CanSession::ReconnectHooks hooks;
+        hooks.find = [](const CanAdapterRef &previous) { return previous; }; // not the real USB ports
         hooks.delayMs = 30;
         hooks.openBus = [&](SlcanBus &adapter, const QString &) {
             FakeCanable &device = ++opens == 1 ? first : second;
@@ -470,6 +471,7 @@ private slots:
         JointBus bus;
         int opens = 0;
         CanSession::ReconnectHooks hooks;
+        hooks.find = [](const CanAdapterRef &previous) { return previous; }; // not the real USB ports
         hooks.delayMs = 30;
         hooks.openBus = [&](SlcanBus &adapter, const QString &) {
             FakeCanable &device = ++opens == 1 ? first : second;

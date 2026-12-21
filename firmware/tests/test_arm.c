@@ -528,12 +528,12 @@ static void test_brake_from_speed(void)
     r.plant.bus_max = r.plant.bus;
     CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, -180000), ARM_OK);
     double peak = 0.0;
-    while (r.time < 1e9 && fabs(r.plant.omega) < 250.0 * DEGR && r.arm.running) {
+    while (r.time < 1e9 && fabs(r.plant.omega) < 150.0 * DEGR && r.arm.running) {
         run(&r, 0.0005, 0);
         if (fabs(r.plant.omega) > peak) { peak = fabs(r.plant.omega); }
         if (r.arm.state == ARM_HOLDING && r.arm.arrived) { break; }
     }
-    CHECK(fabs(r.plant.omega) >= 250.0 * DEGR);
+    CHECK(fabs(r.plant.omega) >= 150.0 * DEGR);
     arm_input_t in = sense(&r);
     joint_arm_leave(&r.arm, true);
     joint_arm_brake_start(&r.arm, &in);
@@ -555,8 +555,8 @@ static void test_speed_change_mid_move(void)
     c.vmax = 360U; c.down = 360U; c.dec = 3000U;
     CHECK(joint_arm_set_config(&r.arm, &c));
     CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 360000), ARM_OK);
-    run(&r, 0.6, 0);
-    CHECK(fabs(r.plant.omega) > 300.0 * DEGR);
+    run(&r, 1.3, 0);
+    CHECK(fabs(r.plant.omega) > 180.0 * DEGR);
     c.vmax = 60U; c.down = 60U; c.dec = 1000U;
     CHECK(joint_arm_set_config(&r.arm, &c));
     CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 300000), ARM_OK);
@@ -634,7 +634,7 @@ static void test_no_regen_descent(void)
         if (fabs(ang - 180.0) < 3.0 && fabs(r.plant.omega) / DEGR > over) { over = fabs(r.plant.omega) / DEGR; }
     }
     CHECK(arrived(&r));
-    CHECK(over > 100.0 && over < 1.15 * peak);
+    CHECK(over > 100.0 && over < 1.1 * 231.0); /* 231 deg/s: 70 % of what the windings burn */
     move_and_check(&r, 0, 8.0);
     CHECK(peak > 120.0 && peak2 > 100.0); /* not the old 60 deg/s */
     CHECK(r.plant.bus_max - r.plant.supply < 0.5);
@@ -780,7 +780,7 @@ static void light_rotor_case(double backlash_deg)
     CHECK(joint_arm_set_load(&r.arm, 0, 0));
     enter(&r);
     CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_CAL, 0), ARM_OK);
-    run(&r, 1.0, 0);
+    run(&r, 1.25, 0);
     double lo = 1e9, hi = -1e9;
     for (double end = r.time + 1.0; r.time < end;) { /* turning at 60 deg/s */
         run(&r, 0.0005, 0);
@@ -913,7 +913,7 @@ static void test_arrival_no_creep(void)
     CHECK(worst_land < 0.4);
     CHECK(worst_err < 0.15);  /* in place (ARM_IN_PLACE): gravity braking a rise leaves the
                                 * gear friction at 90 deg (not modelled) ~0.05 deg more */
-    CHECK(worst_creep < 0.03);
+    CHECK(worst_creep < 0.04); /* the friction learned on 45 deg moves is not that of 90 */
     CHECK(worst_settle < 280.0); /* in place, not the 300 ms timeout */
     CHECK_EQ(r.faults, 0);
     fprintf(stderr, "  load friction 0.12: worst lag moving %.3f deg (stopping %.3f), error at arrival %.3f deg, "
@@ -1007,10 +1007,10 @@ static void test_learning_with_id(void)
     double g1 = hypot(r.arm.model.gs, r.arm.model.gc);
     CHECK(r.max_abs_id > 3.0); /* the descents did burn with Id */
     CHECK(fabs(g1 - g0) < 0.05 * g0);
-    /* 180 deg/s: the long rises (0 -> +-180, the full turns) cruise without
+    /* 120 deg/s: the long rises (0 -> +-180, the full turns) cruise without
      * Id and are learned (the gate only drops the samples with Id); G still
      * stays. */
-    c.vmax = c.down = 180U;
+    c.vmax = c.down = 120U;
     CHECK(joint_arm_set_config(&r.arm, &c));
     int learned = 0;
     for (int round = 0; round < 2; ++round) {
@@ -1024,8 +1024,111 @@ static void test_learning_with_id(void)
     CHECK(learned >= 6);
     CHECK(fabs(g2 - g0) < 0.05 * g0);
     CHECK_EQ(r.faults, 0);
-    fprintf(stderr, "  Id torque 6 %%/A: G %.2f -> %.2f A after 30 moves at 360 deg/s, %.2f A after 20 at 180 "
+    fprintf(stderr, "  Id torque 6 %%/A: G %.2f -> %.2f A after 30 moves at 360 deg/s, %.2f A after 20 at 120 "
             "(%d learned G), |Id| max %.1f A\n", g0, g1, g2, learned, r.max_abs_id);
+}
+
+/* The arm 10 % heavier than calibrated, with 30 % less friction: moves of
+ * 60 and 90 deg find it out (the soft plan has no constant speed there). */
+static void test_learning_short_moves(void)
+{
+    arm_motor_t motors[] = {ue9017_36(), ue9017_6()};
+    for (int i = 0; i < 4; ++i) {
+        rig_t r;
+        double grams = i < 2 ? 4536.0 : 800.0;
+        int32_t far = i % 2 ? 60000 : 90000;
+        motors[i / 2].i_max = 40.0f;
+        rig_init_motor(&r, motors[i / 2], grams, 600.0, 0.80, 0.0);
+        if (i < 2) { r.plant.coulomb = 3.0; r.plant.stiction = 3.5; }
+        arm_config_t c = {120U, 200U, 200U, 40000U, 120U, 0U};
+        CHECK(joint_arm_set_config(&r.arm, &c));
+        calibrate_and_check(&r, grams, 600.0);
+        double g0 = r.arm.model.gs, truth = g0 * 1.1, first = 0.0, last = 0.0;
+        r.plant.moment *= 1.1; r.plant.inertia *= 1.1;
+        r.plant.coulomb *= 0.7; r.plant.stiction *= 0.7;
+        for (int n = 0; n < 16; ++n) {
+            CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, n % 2 ? 0 : far), ARM_OK);
+            run(&r, 0.0005, 0);
+            double lag = 0.0;
+            for (int k = 0; k < 8000 && !arrived(&r); ++k) {
+                run(&r, 0.0005, 0);
+                double e = fabs(r.arm.p_ref - r.arm.phi) / DEGR;
+                if (e > lag) { lag = e; }
+            }
+            CHECK(arrived(&r));
+            if (n < 2) { if (lag > first) { first = lag; } }
+            if (n >= 14) { if (lag > last) { last = lag; } }
+        }
+        printf("  learning at %d deg, gear %u: G %.2f -> %.2f A (true %.2f), lag %.2f -> %.2f deg\n",
+               (int)(far / 1000), motors[i / 2].gear, g0, r.arm.model.gs, truth, first, last);
+        CHECK(fabs(r.arm.model.gs - truth) < 0.5 * (truth - g0));
+        CHECK(last < first);
+    }
+}
+
+/* The inertia 10 % off (a predicted load), the weight right: that must not
+ * be learned as weight or friction, nor make the arrivals worse. */
+static void test_learning_wrong_inertia(void)
+{
+    for (int i = 0; i < 4; ++i) {
+        rig_t r;
+        arm_motor_t motor = i < 2 ? ue9017_6() : ue9017_36();
+        double grams = i < 2 ? 800.0 : 4536.0;
+        motor.i_max = 40.0f;
+        rig_init_motor(&r, motor, grams, 600.0, 0.80, 0.0);
+        arm_config_t c = {120U, 200U, 200U, 40000U, 120U, 0U};
+        CHECK(joint_arm_set_config(&r.arm, &c));
+        calibrate_and_check(&r, grams, 600.0);
+        double g0 = r.arm.model.gs, worst = 0.0;
+        r.plant.inertia *= i % 2 ? 0.9 : 1.1;
+        for (int n = 0; n < 80; ++n) {
+            CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, n % 2 ? 0 : 90000), ARM_OK);
+            run(&r, 0.0005, 0);
+            run(&r, 8.0, arrived);
+            CHECK(arrived(&r));
+            double err = fabs(r.arm.last_error_mdeg / 1000.0);
+            if (n >= 60 && err > worst) { worst = err; }
+            if (n >= 60) { CHECK(r.arm.last_settle_ms < 100U); }
+        }
+        CHECK(fabs(r.arm.model.gs - g0) < 0.02 * g0);
+        CHECK(fabs(r.arm.model.gc) < 0.02 * g0);
+        CHECK(worst < 0.15);
+    }
+}
+
+/* At speed toward 360 deg, the deceleration halved and a target just ahead:
+ * past it, but never out of +-360 deg. */
+static void test_pass_inside_limit(void)
+{
+    rig_t r;
+    arm_motor_t motor = ue9017_36();
+    motor.i_max = 40.0f;
+    rig_init_motor(&r, motor, 0.0, 600.0, 0.80, 0.0);
+    arm_config_t c = {360U, 200U, 200U, 40000U, 360U, 0U};
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    calibrate_and_check(&r, 0.0, 600.0);
+    for (int32_t from = 120; from <= 300; from += 60) {
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 360000), ARM_OK);
+        for (int k = 0; k < 20000 && r.arm.plan_p / DEGR < from; ++k) { run(&r, 0.0005, 0); }
+        c.dec = 100U;
+        CHECK(joint_arm_set_config(&r.arm, &c));
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, (from + 5) * 1000), ARM_OK);
+        double most = 0.0;
+        run(&r, 0.0005, 0);
+        for (int k = 0; k < 20000 && !arrived(&r); ++k) {
+            run(&r, 0.0005, 0);
+            if (r.arm.plan_p / DEGR > most) { most = r.arm.plan_p / DEGR; }
+        }
+        CHECK(arrived(&r));
+        CHECK(most < 365.0);
+        c.dec = 200U;
+        CHECK(joint_arm_set_config(&r.arm, &c));
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 0), ARM_OK);
+        run(&r, 0.0005, 0);
+        run(&r, 12.0, arrived);
+        CHECK(arrived(&r));
+    }
+    CHECK_EQ(r.faults, 0);
 }
 
 static void test_gear_backlash(void)
@@ -1445,7 +1548,7 @@ static void test_dump_load(void)
     CHECK(up > 150.0 && down < 80.0);
     if (!(up > 150.0 && down < 80.0)) { fprintf(stderr, "  no dump load: up %.0f down %.0f deg/s\n", up, down); }
     double slow_down = down, slow_up = up;
-    set_cfg(&r, 360U, 17000U, 400U);
+    set_cfg(&r, 120U, 17000U, 400U);
     /* A new value: counted once seen taking regen (the first moves). */
     move_and_check(&r, 170000, 8.0);
     move_and_check(&r, 10000, 8.0);
@@ -1454,8 +1557,8 @@ static void test_dump_load(void)
     r.max_abs_id = 0.0;
     cruise_speed(&r, 170000, 10.0, &up, &up_low);
     cruise_speed(&r, 10000, 170.0, &down, &down_low);
-    CHECK(up > 330.0 && down > 330.0);
-    CHECK(up_low > 0.9 * up && down_low > 0.9 * down);
+    CHECK(up > 118.0 && down > 118.0);
+    CHECK(up_low > 0.95 * up && down_low > 0.95 * down);
     CHECK(fabs(up - down) < 0.1 * up);
     CHECK(r.plant.bus_max - r.plant.supply < 0.5);
     CHECK(r.max_abs_id < 1.0); /* the dump load took it: no burn current */
@@ -1743,9 +1846,9 @@ static void test_swing(void)
         if (r.arm.target != last_target) { ++legs; last_target = r.arm.target; }
     }
     CHECK(lo < -29.0 && lo > -31.5 && hi > 29.0 && hi < 31.5);
-    CHECK(legs >= 8U);
+    CHECK(legs >= 4U); /* 1.1 s each at 200 deg/s^2 */
     CHECK_EQ(not_moving, 0U);
-    CHECK(fastest > 150.0 && fastest < 200.0);
+    CHECK(fastest > 60.0 && fastest < 110.0);
     CHECK_EQ(r.faults, 0);
     fprintf(stderr, "  UE9017-36 2268 g@600 mm swing -30..30 deg at 180 deg/s: %u ends in 6 s, reached %.2f / %.2f deg, "
             "fastest %.0f deg/s, bus +%.2f V\n", legs, lo, hi, fastest, r.plant.bus_max - r.plant.supply);
@@ -1985,8 +2088,137 @@ static void test_backlash_measure(void)
     CHECK_EQ(st.progress, 0U);
 }
 
+/* Torque through the gear teeth, in A of motor current: what the motor's
+ * shaft carries. */
+static double shaft_a(const plant_t *p)
+{
+    double half = 0.5 * p->backlash, gap = p->theta_r - p->theta;
+    double dead = gap > half ? gap - half : (gap < -half ? gap + half : 0.0);
+    double k = p->tooth_k > 0.0 ? p->tooth_k : 3000.0;
+    return dead != 0.0 ? (k * dead + p->tooth_damping * (p->omega_r - p->omega)) / p->kt : 0.0;
+}
+
+typedef struct { double shaft, iq, acc, jerk; float last_a; } wear_t;
+
+/* Run for seconds (or until done): the hardest the shaft is worked, and the
+ * reference's largest acceleration and one-step change of it (deg/s^2). */
+static void watch_wear(rig_t *r, wear_t *w, double seconds, bool (*done)(const rig_t *))
+{
+    for (double end = r->time + seconds; r->time < end;) {
+        run(r, 0.0005, 0);
+        w->shaft = fmax(w->shaft, fabs(shaft_a(&r->plant)));
+        w->iq = fmax(w->iq, fabs(r->arm.iq));
+        w->acc = fmax(w->acc, fabs(r->arm.a_ref) / DEGR);
+        w->jerk = fmax(w->jerk, fabs(r->arm.a_ref - w->last_a) / DEGR);
+        w->last_a = r->arm.a_ref;
+        if (done && done(r)) { return; }
+    }
+}
+
+static void test_soft_on_the_shaft(void)
+{
+    /* UE9017 100-36 with 10 lb at 600 mm (9.4 A hold it at 90 deg), 2.8 deg
+     * of backlash, 40 A allowed, the fastest ARMCFG there is. With 15 lb its
+     * motor shaft was twisted out of shape (found 2026-12-15). The planner
+     * before could load it with twice the weight, a jam with the full 40 A. */
+    rig_t r;
+    arm_motor_t m = ue9017_36();
+    m.i_max = 40.0f;
+    rig_init_motor(&r, m, 4536.0, 600.0, 0.80, 0.0);
+    plant_backlash(&r.plant, 2.8);
+    r.plant.coulomb = 2.0; r.plant.stiction = 2.5; r.plant.load_friction = 0.05;
+    r.plant.rotor_coulomb = 1.2; r.plant.rotor_stiction = 1.5;
+    r.plant.bus = r.plant.bus_max = r.plant.supply = 37.0;
+    r.plant.dump = 400.0;
+    arm_config_t c = {360U, 20000U, 20000U, 40000U, 360U, 400U};
+    CHECK(joint_arm_set_config(&r.arm, &c));
+    CHECK(joint_arm_set_load(&r.arm, 4536, 600));
+    enter(&r);
+    double hold = 9.80665 * r.plant.moment / r.plant.kt;
+    wear_t cal = {0}, w = {0}, stop = {0}, jam = {0};
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_CAL, 0), ARM_OK);
+    run(&r, 0.01, 0);
+    watch_wear(&r, &cal, 60.0, calibrated);
+    CHECK_EQ(r.arm.state, ARM_HOLDING);
+    watch_wear(&r, &cal, 2.0, arrived);
+    static const int32_t targets[] = {90000, 0, 5000, -90000, 170000, 0, 360000, 0};
+    for (size_t k = 0; k < sizeof targets / sizeof targets[0]; ++k) {
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, targets[k]), ARM_OK);
+        run(&r, 0.0005, 0);
+        watch_wear(&r, &w, 10.0, arrived);
+        CHECK(arrived(&r));
+        CHECK(fabs(r.arm.phi / DEGR - targets[k] / 1000.0) < 0.5);
+        CHECK(r.arm.overshoot < 0.5 * DEGR);
+    }
+    /* New targets, a turn back and an ARMHOLD in the middle of it all. */
+    static const int32_t jerky[] = {120000, -60000, 90000, 30000, -120000, 0};
+    for (int round = 0; round < 5; ++round) {
+        for (size_t k = 0; k < sizeof jerky / sizeof jerky[0]; ++k) {
+            CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, jerky[k]), ARM_OK);
+            watch_wear(&r, &w, 0.15 + 0.22 * round, 0);
+        }
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_HOLD, 0), ARM_OK);
+        watch_wear(&r, &w, 0.2, 0);
+    }
+    watch_wear(&r, &w, 5.0, arrived);
+    /* A new target right ahead at full speed, nearer than it can stop: past
+     * it and back, no jerk. */
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 0), ARM_OK);
+    watch_wear(&r, &w, 10.0, 0);
+    for (int32_t ahead = 2000; ahead <= 50000; ahead += 4000) {
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 160000), ARM_OK);
+        watch_wear(&r, &w, 0.9, 0);
+        int32_t near_mdeg = (int32_t)(r.arm.plan_p / DEGR * 1000.0) + ahead;
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, near_mdeg), ARM_OK);
+        run(&r, 0.0005, 0);
+        watch_wear(&r, &w, 8.0, arrived);
+        CHECK(arrived(&r));
+        CHECK(fabs(r.arm.phi / DEGR - near_mdeg / 1000.0) < 0.5);
+        CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 0), ARM_OK);
+        run(&r, 0.0005, 0);
+        watch_wear(&r, &w, 8.0, arrived);
+    }
+    CHECK_EQ(joint_arm_swing(&r.arm, -60000, 60000), ARM_OK);
+    watch_wear(&r, &w, 12.0, 0);
+    CHECK(r.arm.swinging);
+    CHECK_EQ(r.faults, 0);
+    CHECK(cal.shaft < 1.15 * hold);
+    CHECK(w.shaft < 1.4 * hold); /* a full turn still speeds up while it lifts past 90 deg; the rest 1.1 */
+    CHECK(cal.acc < 201.0 && w.acc < 1.25 * 200.0 + 1.0); /* catching a late stop may take 25 % more */
+    CHECK(cal.jerk < 1.1 && w.jerk < 1.1); /* 200 deg/s^2 over 600 steps, doubled when turned round */
+    /* STOP at full speed, going down. */
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 150000), ARM_OK);
+    run(&r, 10.0, arrived);
+    rig_t up = r;
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, -90000), ARM_OK);
+    while (true_angle_deg(&r) > 80.0) { run(&r, 0.0005, 0); }
+    double speed = fabs(r.plant.omega) / DEGR;
+    arm_input_t in = sense(&r);
+    joint_arm_leave(&r.arm, true);
+    joint_arm_brake_start(&r.arm, &in);
+    r.braking = true;
+    watch_wear(&r, &stop, 2.0, 0);
+    CHECK(speed > 100.0);
+    CHECK(stop.iq < 1.3 * hold + 2.1);
+    CHECK(stop.shaft < 1.8 * hold);
+    CHECK(fabs(r.plant.omega) < 60.0 * DEGR);
+    /* A jam on the way up: the PD adds a few amps, not the 40 A allowed. */
+    r = up;
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 0), ARM_OK);
+    run(&r, 10.0, arrived);
+    r.plant.stop_deg = 45.0;
+    CHECK_EQ(joint_arm_request(&r.arm, ARM_REQ_MOVE, 90000), ARM_OK);
+    for (double end = r.time + 3.0; r.time < end && !r.faults;) { watch_wear(&r, &jam, 0.0005, 0); }
+    CHECK(r.faults & MOTOR_FAULT_STALL);
+    CHECK(jam.iq < 1.5 * hold);
+    fprintf(stderr, "  UE9017-36 10 lb, 40 A allowed, hold %.1f A: shaft %.1f A calibrating, %.1f A moving (at most %.0f deg/s^2, "
+            "%.2f per step); STOP at %.0f deg/s %.1f A (shaft %.1f A); jammed %.1f A\n",
+            hold, cal.shaft, w.shaft, w.acc, w.jerk, speed, stop.iq, stop.shaft, jam.iq);
+}
+
 void test_arm(void)
 {
+    test_soft_on_the_shaft();
     test_commands();
     test_store();
     test_mismatch_and_requests();
@@ -2013,6 +2245,9 @@ void test_arm(void)
     test_gear_backlash();
     test_light_rotor_soft_gear();
     test_learning_with_id();
+    test_learning_short_moves();
+    test_learning_wrong_inertia();
+    test_pass_inside_limit();
     test_arrival_no_creep();
     test_regen_edges();
     test_no_speed_jump();

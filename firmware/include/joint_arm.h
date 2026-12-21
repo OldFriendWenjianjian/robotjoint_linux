@@ -2,7 +2,7 @@
 #define JOINT_ARM_H
 /* Swing-arm mode (firmware/ARM.md): computed-torque control of a pendulum
  * arm on the output shaft. No integrator anywhere: gravity, friction and
- * inertia feed-forward plus a stiff PD around a trapezoid reference.
+ * inertia feed-forward plus a stiff PD around a soft S-curve reference.
  *
  * Pure C (single-precision float), no MCU headers. motor_control.c calls
  * joint_arm_step() / joint_arm_brake_step() at 2 kHz from the ADC ISR; the
@@ -14,6 +14,7 @@
 
 #define ARM_RATE_HZ            2000U
 #define ARM_DT                 (1.0f / (float)ARM_RATE_HZ)
+#define ARM_SOFT_STEPS         600U  /* 0.3 s: the moving average that makes every reference an S-curve */
 #define ARM_LOG_SIZE           16U
 #define ARM_SET_COUNT          8U
 #define ARM_TARGET_LIMIT_MDEG  360000L
@@ -50,7 +51,7 @@ typedef enum { ARM_BRIDGE_OFF = 0, ARM_BRIDGE_BRAKE = 1, ARM_BRIDGE_RUN = 2 } ar
  * deg/s (descent speed limit), W (a dump load on the supply takes this much
  * regeneration; 0: the supply sinks nothing). */
 typedef struct { uint16_t vmax, acc, dec, cur, down, dump; } arm_config_t;
-#define ARM_CONFIG_DEFAULT {180U, 1500U, 3000U, 10000U, 180U, 0U}
+#define ARM_CONFIG_DEFAULT {180U, 200U, 200U, 10000U, 180U, 0U} /* acc, dec: ARM_SOFT_ACC is the most anyway */
 #define ARM_VMAX_LIMIT     360U
 #define ARM_CUR_LIMIT_MA   40000U /* ARMCFG cur; the motor's own ceiling (i_max) applies too */
 #define ARM_DUMP_LIMIT_W   2000U
@@ -252,8 +253,15 @@ typedef struct {
     float quiet;               /* 0..1: how far the quiet-hold low-pass acts this step */
     bool quiet_on;             /* in quiet hold (entered below 0.5 deg / 2.5 deg/s, left above 1 / 5) */
     float i_hold;              /* A: integral of the hold error (locks the held position against a push) */
-    float p_ref, v_ref, a_ref, target;
-    bool traj_active;
+    float p_ref, v_ref, a_ref, target; /* what the arm follows: the plan below, averaged */
+    bool traj_active;          /* until the averaged reference stands on the target */
+    float plan_p, plan_v, plan_a, plan_step; /* the planner; its last step (rad) */
+    bool plan_active;
+    int32_t soft[ARM_SOFT_STEPS]; /* the plan's last steps, 2^-30 rad */
+    int64_t soft_sum, soft_lag;   /* their sum; the plan less the reference, times ARM_SOFT_STEPS */
+    uint16_t soft_i, soft_n, soft_left; /* next slot; steps stored; until only zeros are left */
+    float soft_snap;           /* rad: the plan's last hop onto its target, faded in */
+    float soft_clock;          /* the governor's slowed time */
     uint16_t lag_steps, fast_steps;
     /* regen */
     float v0, id_volt;
@@ -273,8 +281,9 @@ typedef struct {
     float move_start, peak_omega, overshoot, move_dir;
     int32_t last_error_mdeg;
     uint32_t last_settle_ms;
-    /* learning: cruise sums r*x and x*x for gs gc fp fn b, then j */
+    /* learning: sums over the middle of a move, r*x and x*x for gs gc fp fn b, then j */
     float learn_rx[6], learn_xx[6];
+    float learn_xa[5];         /* x*a_ref: takes the inertia's error out (learn_update) */
     uint32_t learn_n;
     /* calibration */
     uint8_t cal_phase;
@@ -284,6 +293,7 @@ typedef struct {
     uint32_t cal_npos, cal_nneg, cal_clipped;
     /* brake */
     uint32_t brake_steps, brake_still;
+    float brake_iq, brake_omega; /* current and speed when the brake took over */
     /* log */
     arm_log_t log[ARM_LOG_SIZE];
     uint8_t log_head, log_count;

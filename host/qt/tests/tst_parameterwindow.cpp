@@ -651,7 +651,7 @@ private slots:
         QCOMPARE(questions,QStringList{QStringLiteral("摆臂垂直向下了吗？\n校准时会转一整圈，周围不能有障碍。")});
         QVERIFY(device.commands.isEmpty());
         answer=true;calibrate->click();
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 2000 300","ARMCFG 180 1200 2400 10000 180","ARMCAL"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 2000 300","ARMCFG 180 200 200 10000 180","ARMCAL"}),1500);
         auto *progress=window.findChild<QProgressBar*>("armCalibrationProgress");
         auto *status=window.findChild<QLabel*>("armCalibration");
         QTRY_VERIFY_WITH_TIMEOUT(!progress->isHidden(),1000);
@@ -683,7 +683,7 @@ private slots:
         QVERIFY(!mass->isEnabled());QVERIFY(window.findChild<QSpinBox*>("armSpeed")->isEnabled());
         QVERIFY(window.findChild<QSpinBox*>("armDump")->isEnabled());
         calibrate->click();
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 2000 300","ARMCFG 180 1200 2400 10000 180","ARMCAL","ARMCAL"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 2000 300","ARMCFG 180 200 200 10000 180","ARMCAL","ARMCAL"}),1500);
         QCOMPARE(questions.size(),3);
         QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("校准中"),1000);
     }
@@ -697,7 +697,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(calibrate->isEnabled(),1000);
         window.findChild<QDoubleSpinBox*>("armLoadMass")->setValue(0.8);
         calibrate->click();
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 800 300","ARMCFG 180 1200 2400 10000 180","ARMCAL"}),3000);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 800 300","ARMCFG 180 200 200 10000 180","ARMCAL"}),3000);
         QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("校准中"),1000);
         QVERIFY(!window.findChild<QLabel*>("message")->text().contains(QStringLiteral("拒绝")));
     }
@@ -733,7 +733,7 @@ private slots:
         QVERIFY(!window.findChild<QPushButton*>("armMove")->isEnabled());
         calibrate->click();
         // The position came back with the model, still a fresh zero: it may be stale (a repair, a remount).
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"MOTOR 3","ZEROPOS","ARMLOAD 2268 600","ARMCFG 180 1200 2400 10000 180","ARMCAL"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"MOTOR 3","ZEROPOS","ARMLOAD 2268 600","ARMCFG 180 200 200 10000 180","ARMCAL"}),1500);
         QCOMPARE(questions,QStringList{QStringLiteral("摆臂垂直向下了吗？\n校准时会转一整圈，周围不能有障碍。")});
         QTRY_COMPARE_WITH_TIMEOUT(window.findChild<QLabel*>("armState")->text(),QStringLiteral("校准中"),1000);
     }
@@ -812,7 +812,7 @@ private slots:
         calibrate->click();QTest::qWait(150);
         QCOMPARE(device.commands,(QList<QByteArray>{"MOTOR 3"})); // "no": nothing moves
         answer=true;calibrate->click();
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"MOTOR 3","ZEROPOS","ARMLOAD 2268 600","ARMCFG 180 1200 2400 10000 180","ARMCAL"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"MOTOR 3","ZEROPOS","ARMLOAD 2268 600","ARMCFG 180 200 200 10000 180","ARMCAL"}),1500);
         // Already confirmed, position still lost (e.g. a failed restore before): ZEROPOS, then calibrate.
         Device again;again.enableArm();again.parameters["ARMLOADG"]="2268";again.parameters["ARMLOADMM"]="600";
         again.positionState=" POSAPI=1 POSVALID=0 NVPOS=4 POSREST=0 PFAIL=0";again.ready=0;
@@ -820,7 +820,7 @@ private slots:
         auto *calibrate2=second.findChild<QPushButton*>("armCalibrate");
         QTRY_VERIFY_WITH_TIMEOUT(calibrate2->isEnabled(),1000);
         calibrate2->click();
-        QTRY_COMPARE_WITH_TIMEOUT(again.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 2268 600","ARMCFG 180 1200 2400 10000 180","ARMCAL"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(again.commands,(QList<QByteArray>{"ZEROPOS","ARMLOAD 2268 600","ARMCFG 180 200 200 10000 180","ARMCAL"}),1500);
         // Soft limits on: ZEROPOS would be refused, so there is nothing to start.
         Device limited;limited.enableArm();limited.parameters["PLIM"]="1";
         limited.positionState=" POSAPI=1 POSVALID=0 NVPOS=4 POSREST=0 PFAIL=0";limited.ready=0;
@@ -845,7 +845,7 @@ private slots:
         auto *move=window.findChild<QPushButton*>("armMove");
         QTRY_VERIFY_WITH_TIMEOUT(move->isEnabled(),1000);
         window.findChild<QDoubleSpinBox*>("armTarget")->setValue(30);move->click();
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 180 1200 2400 10000 180","ARM 30000"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 180 200 200 10000 180","ARM 30000"}),1500);
     }
     void armMoveWritesSpeedThenTarget() {
         Device device;device.enableArm();device.armOk=true;
@@ -859,8 +859,8 @@ private slots:
         speed->setValue(90);QCOMPARE(QSettings().value("arm/speed").toInt(),90);
         target->setValue(-45.5);
         QTest::keyClick(target,Qt::Key_Return);
-        // ARMCFG keeps the device's acceleration and deceleration; the current is the motor's maximum (10 A without ARMIMAX).
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 90 1200 2400 10000 90","ARM -45500"}),1500);
+        // ARMCFG holds the acceleration and deceleration to 200 deg/s^2; the current is the motor's maximum (10 A without ARMIMAX).
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 90 200 200 10000 90","ARM -45500"}),1500);
         QTRY_VERIFY_WITH_TIMEOUT(move->isEnabled(),1000);
         auto *state=window.findChild<QLabel*>("armState");
         QCOMPARE(state->text(),QStringLiteral("移动中"));
@@ -873,7 +873,7 @@ private slots:
         // A new speed while holding: ARMCFG first, then the target.
         QTRY_VERIFY_WITH_TIMEOUT(move->isEnabled(),1000);
         speed->setValue(120);target->setValue(30);move->click();
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands.mid(3),(QList<QByteArray>{"ARMCFG 120 1200 2400 10000 120","ARM 30000"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands.mid(3),(QList<QByteArray>{"ARMCFG 120 200 200 10000 120","ARM 30000"}),1500);
         // The global stop lowers the arm under the damping brake, then PWM turns off.
         QTRY_VERIFY_WITH_TIMEOUT(move->isEnabled(),1000);
         window.findChild<QPushButton*>("stopMotor")->click();
@@ -928,7 +928,7 @@ private slots:
         QCOMPARE(QSettings().value("arm/dump").toInt(),300);
         swing->click();
         // ARMCFG first (new dump power; the current is the motor's maximum, ARMIMAX), then the swing.
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 180 1200 2400 17000 180 300","ARMSWING -45000 60000"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 180 200 200 17000 180 300","ARMSWING -45000 60000"}),1500);
         QTRY_COMPARE_WITH_TIMEOUT(state->text(),QStringLiteral("摆动"),1000);
         QTRY_VERIFY_WITH_TIMEOUT(swing->isEnabled()&&move->isEnabled()&&hold->isEnabled(),1000);
         QVERIFY(!window.findChild<QDoubleSpinBox*>("armLoadMass")->isEnabled());QVERIFY(dump->isEnabled());
@@ -983,7 +983,7 @@ private slots:
         for(auto *label:tabs->widget(4)->findChildren<QLabel*>()) QVERIFY(label->property("role").toString()!="note");
         start->click();
         // The current the load needs first (the motor's maximum), then the measurement.
-        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 180 1200 2400 17000 180","ARMBL"}),1500);
+        QTRY_COMPARE_WITH_TIMEOUT(device.commands,(QList<QByteArray>{"ARMCFG 180 200 200 17000 180","ARMBL"}),1500);
         QTRY_VERIFY_WITH_TIMEOUT(!progress->isHidden(),1000);
         QVERIFY(status->isHidden());QVERIFY(!start->isEnabled());
         QCOMPARE(window.findChild<QLabel*>("armState")->text(),QStringLiteral("齿隙测量"));

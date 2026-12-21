@@ -3,6 +3,7 @@
 #include "test.h"
 #include "motor_control.h"
 #include "if_speed.h"
+#include "joint_position_control.h"
 
 static void test_models(void)
 {
@@ -192,8 +193,56 @@ static void test_if_speed(void)
     CHECK(ms > 1000U && ms < 2000U);
 }
 
+/* A position move of the reference alone (2 kHz, the rotor follows it
+ * exactly): soft start, 200 deg/s^2 at the output, on the target. */
+static void soft_move(uint8_t gear, int64_t counts, uint16_t max_rpm)
+{
+    const int32_t full = (int32_t)joint_position_accel(gear) * 1000 / 2000;
+    int32_t speed = 0, last_step = 0, hardest = 0, first = 0, jerk = 0;
+    uint32_t step_q = 0U;
+    int64_t at_m = 0; /* counts * 1000 * 1000 */
+    int ticks = 0, arrived = 0;
+    for (; ticks < 40000 && !arrived; ++ticks) {
+        int64_t error = counts - at_m / 1000000;
+        int32_t want = joint_position_velocity_gain(error, max_rpm, 40U, joint_position_accel(gear));
+        int32_t next = joint_soft_ramp(speed, want, full, &step_q), step = next - speed;
+        if (ticks < 10 && step > first) { first = step; }
+        if (step > hardest) { hardest = step; }
+        if (step > 0 && step - last_step > jerk) { jerk = step - last_step; }
+        last_step = step > 0 ? step : 0;
+        speed = next;
+        at_m += (int64_t)speed * 16384 * 1000 / (60 * 2000);
+        CHECK(speed <= max_rpm * 1000);
+        arrived = error <= 2 && error >= -2;
+    }
+    CHECK(arrived);
+    CHECK(hardest <= full);
+    CHECK(first <= full / 50 + 1); /* 5 ms in: not a fiftieth of it yet */
+    CHECK(jerk <= full / 300 + 2);
+}
+
+static void test_position_motion(void)
+{
+    CHECK_EQ(joint_position_accel(6U), 200);   /* 200 deg/s^2 at the output */
+    CHECK_EQ(joint_position_accel(36U), 1000); /* 167 deg/s^2 */
+    soft_move(36U, 36LL * 16384 / 4, 1000U);
+    soft_move(36U, 36LL * 16384, 2500U);
+    soft_move(6U, 6LL * 16384 / 4, 500U);
+    soft_move(6U, 6LL * 16384 * 3, 150U);
+    /* Slowing down and turning round follow the envelope at once. */
+    uint32_t q = 5000U;
+    CHECK_EQ(joint_soft_ramp(100000, 0, 500, &q), 99500);
+    CHECK_EQ(q, 0U);
+    CHECK_EQ(joint_soft_ramp(-100000, 50000, 500, &q), -99500);
+    CHECK_EQ(joint_soft_ramp(200, 0, 500, &q), 0);
+    CHECK_EQ(joint_soft_ramp(0, 0, 500, &q), 0);
+    CHECK_EQ(joint_soft_ramp(0, -100000, 500, &q), -1);
+    CHECK(q > 0U);
+}
+
 void test_motor_model(void)
 {
+    test_position_motion();
     test_if_speed();
     test_models();
     test_current_sense_scale();

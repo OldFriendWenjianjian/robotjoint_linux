@@ -28,9 +28,10 @@ static inline uint16_t joint_position_speed_gain(uint16_t configured,
  * the unsaturated endpoint law becomes K*angle_error-D*measured_rpm.
  * The normal velocity/braking envelope bounds vref before the current PI. */
 static inline int32_t joint_position_stiffness_velocity(int64_t error, uint16_t max_rpm,
-                                                       uint16_t stiffness, uint16_t damping)
+                                                       uint16_t stiffness, uint16_t damping,
+                                                       uint16_t accel_rpm_s)
 {
-    int32_t envelope = joint_position_velocity_gain(error, max_rpm, UINT16_MAX);
+    int32_t envelope = joint_position_velocity_gain(error, max_rpm, UINT16_MAX, accel_rpm_s);
     if (envelope == 0) { return 0; }
     if (error > 1000000000LL || error < -1000000000LL) { return envelope; }
     int64_t desired = error * stiffness * 360000LL / (16384UL * damping);

@@ -46,7 +46,7 @@
 | `MOTOR n` | 1–4 | `OK MOTOR TYPE=n` | 确认型号。仅停机、无故障时可用。复位后必须重新发 |
 | `SPEED rpm` | 0 或 ±10…RMAX（电机侧） | 运行中：`OK SPEED RPM=x`；停机：`OK SPEED START QUEUED RPM=x`；为 0 且停机：`OK SPEED PRESET RPM=0; PWM OFF` | 停机时会先自动校准（第 7 节），再进入速度环 |
 | `IFSPEED rpm` | 0 或 ±10…RMAX（电机侧） | `OK IFSPEED RPM=x`；停机时发 0：`OK IFSPEED PRESET RPM=0; PWM OFF` | 不用编码器的速度（I/F）：电流环让一个大小为 ICC 的电流矢量按目标速度旋转，转子跟着转。不需要编码器、校准或保存的位置。启动先在 0° 通电让转子对齐（电流按 10 A/s 升起，至少 0.6 s，且等电流升满才开始转，带重载起步也是满电流；40 A 要 4 s），再以 200 rpm/s 加速；运行中可改速度（0 = 停转并用电流保持）。负载超过该电流的力矩会失步；有编码器时，编码器转速持续低于目标一半约 1 s 报堵转。PLIM=1 且编码器有效时，超出位置范围照样报限位故障（和 SPEED 一样）。只能从停机（WAIT、PWM 关）开始；运行中其他运动命令回 `ERR IFSPEED RUNNING; STOP FIRST` |
-| `POSITION n` | ±1000000000 counts（电机侧累计） | `OK POSITION COUNTS=n` | 停机时先校准再进入位置环 |
+| `POSITION n` | ±1000000000 counts（电机侧累计） | `OK POSITION COUNTS=n` | 停机时先校准再进入位置环。加减速最多为输出轴 200°/s²（6:1 为电机 200 rpm/s），且不超过电机 1000 rpm/s（36:1 约 167°/s²）；起步的加速度在 0.3 s 内慢慢加上 |
 | `MOVE n` | 相对当前位置的 counts | `OK POSITION COUNTS=目标` | |
 | `HOLD` | 无 | `OK POSITION COUNTS=当前位置` | 在当前位置保持 |
 | `START [rpm]` | 可选 rpm | `OK START QUEUED RPM=x` 或 `OK START PRESET RPM=0; PWM OFF` | 调试用 |

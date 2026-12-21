@@ -623,6 +623,7 @@ static volatile int32_t g_position_speed_reference_mrpm;
 static volatile int32_t g_speed_mrpm;
 static volatile int32_t g_target_speed_mrpm;
 static volatile int32_t g_ramped_target_speed_mrpm;
+static uint32_t g_position_ramp_step; /* joint_soft_ramp: the soft start of a position move */
 static int64_t g_speed_integrator_accumulator;
 static int8_t g_speed_integrator_direction;
 static volatile uint16_t g_speed_current_limit_ma;
@@ -2578,6 +2579,7 @@ static void reset_speed_assist_state(void)
 static void reset_speed_outer_state(void)
 {
     g_position_holding = false;
+    g_position_ramp_step = 0U;
     g_current_rise_remainder = g_current_fall_remainder = 0U;
     reset_speed_integrator(0);
     g_speed_current_limit_ma = 0U;
@@ -3615,6 +3617,7 @@ static void update_speed_controller(void)
     }
 
     int32_t ramp_destination_mrpm = g_target_speed_mrpm;
+    const uint16_t position_accel = joint_position_accel(g_motor_profile->gear_ratio);
     bool position_speed_saturated = false;
     if (g_control_mode == MOTOR_MODE_POSITION_CLOSED_LOOP) {
         int64_t position_error = position_error_from_target(
@@ -3628,10 +3631,10 @@ static void update_speed_controller(void)
         g_position_error_counts = position_error;
 
         int32_t position_speed_mrpm = joint_position_velocity_gain(
-            position_error, g_position_max_speed_rpm, g_loop_config.position_kp);
+            position_error, g_position_max_speed_rpm, g_loop_config.position_kp, position_accel);
         int32_t endpoint_speed = joint_position_stiffness_velocity(position_error,
             g_position_max_speed_rpm, g_position_hold_config.stiffness_ma_degree,
-            g_position_hold_config.damping_ma_rpm);
+            g_position_hold_config.damping_ma_rpm, position_accel);
         position_speed_mrpm += (int32_t)((int64_t)(endpoint_speed - position_speed_mrpm) *
             joint_position_endpoint_weight(position_error) / 1000);
         if (g_position_holding) { position_speed_mrpm = 0; }
@@ -3646,9 +3649,14 @@ static void update_speed_controller(void)
     }
     int32_t target_delta = ramp_destination_mrpm -
                            g_ramped_target_speed_mrpm;
-    int32_t slew = fast_outer_mode() ?
-        1000000 / MOTOR_POSITION_CONTROL_RATE_HZ : MOTOR_SPEED_TARGET_SLEW_MRPM;
-    target_delta = clamp_i32(target_delta, -slew, slew);
+    if (g_control_mode == MOTOR_MODE_POSITION_CLOSED_LOOP) {
+        target_delta = joint_soft_ramp(g_ramped_target_speed_mrpm, ramp_destination_mrpm,
+            (int32_t)position_accel * 1000 / MOTOR_POSITION_CONTROL_RATE_HZ, &g_position_ramp_step) -
+            g_ramped_target_speed_mrpm;
+    } else {
+        g_position_ramp_step = 0U;
+        target_delta = clamp_i32(target_delta, -MOTOR_SPEED_TARGET_SLEW_MRPM, MOTOR_SPEED_TARGET_SLEW_MRPM);
+    }
     bool target_releasing_torque =
         ((g_ramped_target_speed_mrpm > 0) && (target_delta < 0)) ||
         ((g_ramped_target_speed_mrpm < 0) && (target_delta > 0));

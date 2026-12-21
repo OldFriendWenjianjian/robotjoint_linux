@@ -1045,18 +1045,21 @@ bool MainWindow::armSupported() const
 { return JointProtocol::hasCapability(m_info,QStringLiteral("ARM")); }
 QByteArray MainWindow::armLoad() const
 { return JointProtocol::armLoadCommand(qRound64(m_armMass->value()*1000),m_armDistance->value()); }
+// deg/s^2, easy on the gear and the motor shaft (ARM.md 3.2). Newer firmware caps it itself; older
+// firmware starts and stops with all the current it may use unless it is told this.
+static constexpr qint64 ArmSoftAcceleration=200;
 QByteArray MainWindow::armConfig() const
 {
-    const auto value=[this](const char *key,qint64 fallback){
-        qint64 n=0; return JointProtocol::integer(m_lastParameters,QString::fromLatin1(key),&n)?n:fallback;
+    const auto soft=[this](const char *key){
+        qint64 n=0; return JointProtocol::integer(m_lastParameters,QString::fromLatin1(key),&n)?qMin(n,ArmSoftAcceleration):ArmSoftAcceleration;
     };
     // No separate descent limit (ARM.md 3.1a): the arm goes down as fast as up (down = vmax), inside what
     // the motor and the dump load can take. The current is what ICC/ICP allow (ARMIMAX; 10 A without it).
     // The dump power only to firmware that has it (PARAMS ARMDUMP): older firmware refuses a sixth value.
     qint64 known=0;
     const qint64 speed=m_armSpeed->value(),dump=JointProtocol::integer(m_lastParameters,"ARMDUMP",&known)?m_armDump->value():-1;
-    const auto command=JointProtocol::armConfigCommand(speed,value("ARMACC",1500),value("ARMDEC",3000),armCurrent(),speed,dump);
-    return command.isEmpty()?JointProtocol::armConfigCommand(speed,1500,3000,10000,speed,dump):command;
+    const auto command=JointProtocol::armConfigCommand(speed,soft("ARMACC"),soft("ARMDEC"),armCurrent(),speed,dump);
+    return command.isEmpty()?JointProtocol::armConfigCommand(speed,ArmSoftAcceleration,ArmSoftAcceleration,10000,speed,dump):command;
 }
 qint64 MainWindow::armCurrent() const
 { qint64 n=0; return JointProtocol::integer(m_lastParameters,"ARMIMAX",&n)?n:10000; }
@@ -1069,11 +1072,13 @@ bool MainWindow::armLoadPending() const
 }
 bool MainWindow::armConfigPending() const
 {
-    qint64 speed=0,down=0,dump=0,current=0;
+    qint64 speed=0,down=0,dump=0,current=0,acceleration=0,deceleration=0;
     if(JointProtocol::integer(m_lastParameters,"ARMVMAX",&speed))
         // An older separate descent limit (ARMVDN below the top speed) is cleared with the next move.
         return speed!=m_armSpeed->value()||(JointProtocol::integer(m_lastParameters,"ARMVDN",&down)&&down!=speed)||
             (JointProtocol::integer(m_lastParameters,"ARMDUMP",&dump)&&dump!=m_armDump->value())||
+            (JointProtocol::integer(m_lastParameters,"ARMACC",&acceleration)&&acceleration>ArmSoftAcceleration)||
+            (JointProtocol::integer(m_lastParameters,"ARMDEC",&deceleration)&&deceleration>ArmSoftAcceleration)||
             (JointProtocol::integer(m_lastParameters,"ARMCUR",&current)&&current!=armCurrent());
     return armConfig()!=m_armConfigSent;
 }
